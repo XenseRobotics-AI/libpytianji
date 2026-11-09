@@ -80,12 +80,18 @@ except ImportError as _native_error:  # pragma: no cover - depends on install
     ControllerMode = None  # type: ignore[assignment,misc]
     API_VERSION = 0
 
+try:
+    from ._native import RecordingTargetUnavailableError
+except ImportError:
+    RecordingTargetUnavailableError = None
+
 __version__ = "0.1.4"
 
 __all__ = [
     "API_VERSION",
     "ControllerMode",
     "NativeTianjiController",
+    "RecordingTargetUnavailableError",
     "TianjiState",
     "TianjiStatus",
     "PinkIKModel",

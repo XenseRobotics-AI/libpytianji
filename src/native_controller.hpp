@@ -7,13 +7,20 @@
 #include <cstdint>
 #include <mutex>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include "recording.hpp"
 
 namespace libpytianji {
 
 class PinkIKModel;
+
+class RecordingTargetUnavailableError : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
 
 constexpr std::size_t kArmCount = 2;
 constexpr std::size_t kArmDof = 7;
@@ -40,8 +47,69 @@ struct TianjiState {
   Pose tcp_left;
   Pose tcp_right;
   std::uint64_t timestamp_ns;
+  std::uint64_t feedback_sequence;
+  std::array<std::uint64_t, 2> arm_sequence;
+  std::array<int, 2> sdk_frame_serial;
+  std::array<std::uint64_t, 2> host_arrival_ns;
+  std::uint64_t read_timestamp_ns;
+  std::uint64_t command_sequence;
+  std::uint64_t command_target_sequence;
+  std::array<std::uint64_t, 2> command_arm_target_sequence;
+  std::uint64_t command_timestamp_ns;
+  Pose planned_tcp_left;
+  Pose planned_tcp_right;
   int fault_code;
   bool valid;
+};
+
+enum class TargetReason : int { StartupAnchor, Target, Held, EnableAnchor,
+                                WatchdogHold, IKRejected, Cancelled, Trajectory };
+struct RecordingTarget {
+  Pose pose[2];
+  std::array<TargetReason, 2> reason;
+  std::uint64_t target_sequence;
+  std::array<std::uint64_t, 2> arm_target_sequence;
+  // All submissions through this generation have been selected or retired
+  // by an explicit hold/cancel/Home transition, independently for each arm.
+  std::array<std::uint64_t, 2> resolved_sequence;
+  std::array<std::uint64_t, 2> release_sequence;
+  std::array<std::uint64_t, 2> arrival_ns;
+  std::array<bool, 2> active;
+  std::uint64_t feedback_sequence;
+  std::uint64_t timestamp_ns;
+  bool valid;
+};
+enum class EventKind : int { TargetSubmit, TargetConsume, PlannerCommand,
+                            SDKEnqueue, SDKSlotReleased, Feedback,
+                            TrajectorySubmit, TrajectoryCompleted, Fault,
+                            IOSafetyHold, Loss, TrajectoryPrecision };
+struct RecordingEvent {
+  EventKind kind{};
+  std::uint64_t sequence{0};
+  std::uint64_t timestamp_ns{0};
+  std::uint64_t end_timestamp_ns{0};
+  std::uint64_t read_start_timestamp_ns{0};
+  std::uint64_t target_sequence{0};
+  std::array<std::uint64_t, 2> arm_target_sequence{};
+  std::array<std::uint64_t, 2> target_arrival_ns{};
+  std::array<std::uint64_t, 2> release_sequence{};
+  std::array<bool, 2> update_mask{};
+  std::array<bool, 2> active_mask{};
+  std::uint64_t command_sequence{0};
+  std::uint64_t feedback_sequence{0};
+  std::uint64_t trajectory_sequence{0};
+  std::array<int, 2> sdk_frame_serial{};
+  std::array<std::uint64_t, 2> host_arrival_ns{};
+  JointVector q{};
+  JointVector dq{};
+  JointVector target_q{};
+  Pose pose[2]{};
+  int status{0};
+  bool simulated{false};
+  bool hold{false};
+  bool at_target{false};
+  bool settled{false};
+  bool feedback_valid{false};
 };
 
 struct TianjiStatus {
@@ -50,6 +118,8 @@ struct TianjiStatus {
   std::uint64_t consumed_sequence{0};
   std::uint64_t trajectory_sequence{0};
   std::uint64_t trajectory_done_sequence{0};
+  bool trajectory_at_target{false};
+  bool trajectory_settled{false};
   std::uint64_t ik_success_count{0};
   std::uint64_t ik_failure_count{0};
   // Number of transitions into the native Cartesian-input watchdog hold.
@@ -80,6 +150,7 @@ struct TianjiStatus {
   // from ever being mistaken for a safe robot target.
   bool feedback_ready{false};
   bool command_ready{false};
+  std::uint64_t diagnostic_dropped{0};
   // A bounded diagnostic copied out of the worker-owned fault buffer.  This
   // lets the Python log distinguish a failed SDK transaction from a normal
   // stop without allocating or formatting text in either real-time loop.
@@ -178,13 +249,22 @@ public:
   void start();
   std::uint64_t submitCartesianTargets(const Pose &left_pose,
                                        const Pose &right_pose,
-                                       const std::array<bool, 2> &active);
+                                       const std::array<bool, 2> &active,
+                                       const std::array<bool, 2> &updated = {true, true});
   std::uint64_t requestJointTrajectory(const ArmVector &left_q,
                                        const ArmVector &right_q,
                                        double duration_s);
   bool waitForTrajectory(double timeout_s);
   TianjiState getState() const;
   TianjiStatus getStatus() const;
+  RecordingTarget getRecordingTarget() const;
+  std::vector<RecordingEvent> drainRecordingEvents();
+  void configureTrajectorySettling(double position_rad, double velocity_rad_s,
+      double duration_s, unsigned int min_samples, double timeout_s,
+      double feedback_max_age_s);
+  void configureSimulatedFeedback(double response_gain, bool publish);
+  void useSimulatedPinocchio(bool enabled);
+  void setRecordingEnabled(bool enabled) noexcept { recording_enabled_.store(enabled); }
   void cancel();
   void stop();
   void estop();
@@ -208,8 +288,10 @@ private:
     Pose pose[2];
     std::array<bool, 2> active;
     std::uint64_t sequence;
-    std::uint64_t arrival_ns;
-    std::uint64_t interval_ns;
+    std::array<std::uint64_t, 2> arm_sequence;
+    std::array<std::uint64_t, 2> release_sequence;
+    std::array<std::uint64_t, 2> arrival_ns;
+    std::array<std::uint64_t, 2> interval_ns;
   };
 
   struct JointTrajectory {
@@ -222,8 +304,12 @@ private:
   struct JointCommand {
     JointVector q;
     std::uint64_t source_sequence;
+    std::array<std::uint64_t, 2> arm_target_sequence;
     std::uint64_t timestamp_ns;
     bool hold;
+    std::uint64_t sequence;
+    std::uint64_t feedback_sequence;
+    std::uint64_t trajectory_sequence;
   };
 
   void startImpl();
@@ -256,6 +342,7 @@ private:
   bool interArmDistanceSafe(const Pose &left, const Pose &right) const noexcept;
   void clearCartesianTargetAfterHome(std::uint64_t home_target_sequence) noexcept;
   void notifyTrajectoryDone(std::uint64_t sequence) noexcept;
+  void recordEvent(RecordingEvent event) noexcept;
 
   std::string robot_ip_;
   std::string kinematics_config_path_;
@@ -304,10 +391,18 @@ private:
   std::atomic<bool> scheduler_degraded_{false};
 
   SeqSlot<CartesianTarget> cartesian_mailbox_;
+  // Only API producers take this mutex. The RT planner only reads the slot.
+  std::mutex target_submit_mutex_;
+  CartesianTarget submitted_target_{};
   SeqSlot<JointTrajectory> trajectory_mailbox_;
   SeqSlot<JointCommand> command_mailbox_;
   SeqSlot<TianjiState> feedback_mailbox_;
   SeqSlot<TianjiState> state_mailbox_;
+  SeqSlot<RecordingTarget> recording_target_mailbox_;
+  DiagnosticBuffer<RecordingEvent, 8192> recording_events_;
+  std::atomic<std::uint64_t> recording_event_sequence_{0};
+  std::atomic<bool> recording_enabled_{false};
+  std::uint64_t reported_dropped_{0};
 
   std::atomic<std::uint64_t> next_cartesian_sequence_{0};
   std::atomic<std::uint64_t> next_trajectory_sequence_{0};
@@ -315,6 +410,8 @@ private:
   std::atomic<std::uint64_t> last_trajectory_arrival_ns_{0};
   std::atomic<std::uint64_t> last_command_sent_ns_{0};
   std::atomic<std::uint64_t> trajectory_done_sequence_{0};
+  std::atomic<bool> trajectory_at_target_{false};
+  std::atomic<bool> trajectory_settled_{false};
   std::atomic<std::uint64_t> cancel_cartesian_sequence_{0};
   std::atomic<std::uint64_t> cancel_trajectory_sequence_{0};
   std::atomic<std::uint64_t> ik_success_count_{0};
@@ -346,8 +443,11 @@ private:
   Pose segment_start_pose_[2]{identityPose(), identityPose()};
   Pose segment_end_pose_[2]{identityPose(), identityPose()};
   std::uint64_t active_cartesian_sequence_{0};
-  std::uint64_t failed_cartesian_sequence_{0};
-  std::uint64_t segment_start_ns_{0};
+  std::array<std::uint64_t, 2> arm_segment_start_ns_{};
+  std::array<std::uint64_t, 2> arm_segment_duration_ns_{};
+  std::array<bool, 2> arm_segment_complete_{{true, true}};
+  std::array<bool, 2> arm_timed_out_{{false, false}};
+  // Joint trajectories still share one duration across both arms.
   std::uint64_t segment_duration_ns_{5'000'000};
   std::array<bool, 2> segment_active_{{false, false}};
   // The first active waypoint after an inactive/re-anchor edge is a hand-off
@@ -356,7 +456,6 @@ private:
   // may move it.  This is enforced in C++ so a stale enable-edge sample from
   // any Python/VR producer cannot move the hardware.
   std::array<bool, 2> segment_activation_hold_{{false, false}};
-  bool cartesian_segment_complete_{false};
   std::uint64_t active_trajectory_seq_{0};
   std::uint64_t last_started_trajectory_seq_{0};
   std::uint64_t trajectory_start_ns_{0};
@@ -366,6 +465,12 @@ private:
   // Native Pink/Pinocchio model.  It is constructed before the worker threads
   // start; the planner only performs fixed-size FK/IK operations afterwards.
   std::unique_ptr<PinkIKModel> pink_ik_;
+  // Python-side FK uses independent Pinocchio Data and cannot block planner IK.
+  std::unique_ptr<PinkIKModel> feedback_fk_;
+  RecordingTarget recording_target_{};
+  FeedbackSettling settling_;
+  std::uint64_t settling_timeout_ns_{5'000'000'000};
+  std::uint64_t planner_command_sequence_{0};
   bool planner_seeded_from_feedback_{false};
 
   // Vendor kinematics configuration and limits; only plannerLoop reads the
@@ -401,6 +506,9 @@ private:
   JointVector io_feedback_dq_{};
   JointVector io_last_sent_q_{};
   TianjiState io_state_{};
+  std::atomic<double> simulated_response_gain_{0.25};
+  std::atomic<bool> simulated_publish_feedback_{true};
+  bool simulated_pinocchio_{false};
 };
 
 } // namespace libpytianji

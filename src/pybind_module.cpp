@@ -57,6 +57,21 @@ py::dict stateToDict(const TianjiState &state) {
   result["tcp_left"] = state.tcp_left;
   result["tcp_right"] = state.tcp_right;
   result["timestamp_ns"] = state.timestamp_ns;
+  result["clock_domain"] = "tianji_native_steady";
+  result["source_timestamp_ns"] = py::none(); // SDK publishes serials, no capture clock
+  result["source_clock_domain"] = py::none();
+  result["feedback_sequence"] = state.feedback_sequence;
+  result["arm_sequence"] = state.arm_sequence;
+  result["sdk_frame_serial"] = state.sdk_frame_serial;
+  result["host_arrival_ns"] = state.host_arrival_ns;
+  result["host_arrival_semantics"] = "first_native_observation_of_sdk_serial";
+  result["read_timestamp_ns"] = state.read_timestamp_ns;
+  result["command_sequence"] = state.command_sequence;
+  result["command_target_sequence"] = state.command_target_sequence;
+  result["command_arm_target_sequence"] = state.command_arm_target_sequence;
+  result["command_timestamp_ns"] = state.command_timestamp_ns;
+  result["planned_tcp_left"] = state.planned_tcp_left;
+  result["planned_tcp_right"] = state.planned_tcp_right;
   result["fault_code"] = state.fault_code;
   result["valid"] = state.valid;
   return result;
@@ -64,11 +79,14 @@ py::dict stateToDict(const TianjiState &state) {
 
 py::dict statusToDict(const TianjiStatus &status) {
   py::dict result;
+  result["clock_domain"] = "tianji_native_steady";
   result["mode"] = NativeTianjiController::modeName(status.mode);
   result["target_sequence"] = status.target_sequence;
   result["consumed_sequence"] = status.consumed_sequence;
   result["trajectory_sequence"] = status.trajectory_sequence;
   result["trajectory_done_sequence"] = status.trajectory_done_sequence;
+  result["trajectory_at_target"] = status.trajectory_at_target;
+  result["trajectory_settled"] = status.trajectory_settled;
   result["ik_success_count"] = status.ik_success_count;
   result["ik_failure_count"] = status.ik_failure_count;
   result["command_timeout_count"] = status.command_timeout_count;
@@ -86,7 +104,91 @@ py::dict statusToDict(const TianjiStatus &status) {
   result["command_timed_out"] = status.command_timed_out;
   result["feedback_ready"] = status.feedback_ready;
   result["command_ready"] = status.command_ready;
+  result["diagnostic_dropped"] = status.diagnostic_dropped;
   result["fault_message"] = std::string(status.fault_message.data());
+  return result;
+}
+
+py::dict targetToDict(const RecordingTarget &target) {
+  static const char *reasons[] = {"startup_anchor", "target", "held", "enable_anchor",
+      "watchdog_hold", "ik_rejected", "cancelled", "trajectory"};
+  py::dict result;
+  result["tcp_left"] = target.pose[0];
+  result["tcp_right"] = target.pose[1];
+  result["reason"] = py::make_tuple(reasons[static_cast<int>(target.reason[0])],
+                                    reasons[static_cast<int>(target.reason[1])]);
+  result["target_sequence"] = target.target_sequence;
+  result["arm_target_sequence"] = target.arm_target_sequence;
+  result["resolved_sequence"] = target.resolved_sequence;
+  result["release_sequence"] = target.release_sequence;
+  result["arrival_ns"] = target.arrival_ns;
+  result["active_mask"] = target.active;
+  result["feedback_sequence"] = target.feedback_sequence;
+  result["timestamp_ns"] = target.timestamp_ns;
+  result["clock_domain"] = "tianji_native_steady";
+  result["valid"] = target.valid;
+  return result;
+}
+
+py::dict eventToDict(const RecordingEvent &event) {
+  static const char *names[] = {"target_submit", "target_consume", "planner_command",
+      "sdk_enqueue", "sdk_slot_released", "feedback", "trajectory_submit",
+      "trajectory_completed", "fault", "io_safety_hold", "diagnostic_loss", "trajectory_precision"};
+  py::dict result;
+  result["stream"] = "tianji_native";
+  result["event"] = names[static_cast<int>(event.kind)];
+  result["clock_domain"] = "tianji_native_steady";
+  result["timestamp_ns"] = event.timestamp_ns;
+  result["sequence"] = event.sequence;
+  result["simulated"] = event.simulated;
+  if (event.kind == EventKind::Loss) {
+    result["dropped_total"] = event.target_sequence;
+    result["dropped_since_drain"] = event.command_sequence;
+    result["valid"] = false;
+    return result;
+  }
+  result["end_timestamp_ns"] = event.end_timestamp_ns;
+  result["target_sequence"] = event.target_sequence;
+  result["arm_target_sequence"] = event.arm_target_sequence;
+  result["command_sequence"] = event.command_sequence;
+  result["feedback_sequence"] = event.feedback_sequence;
+  result["trajectory_sequence"] = event.trajectory_sequence;
+  result["status"] = event.status;
+  result["hold"] = event.hold;
+  if (event.kind == EventKind::Feedback) {
+    result["read_start_timestamp_ns"] = event.read_start_timestamp_ns;
+    result["sdk_frame_serial"] = event.sdk_frame_serial;
+    result["host_arrival_ns"] = event.host_arrival_ns;
+    result["host_arrival_semantics"] = "first_native_observation_of_sdk_serial";
+    result["source_timestamp_ns"] = py::none();
+    result["source_clock_domain"] = py::none();
+    result["dq"] = event.dq;
+  }
+  if (event.kind == EventKind::TrajectoryCompleted || event.kind == EventKind::TrajectoryPrecision) {
+    result["completed"] = event.kind == EventKind::TrajectoryCompleted;
+    result["at_target"] = event.at_target;
+    result["settled"] = event.settled;
+    result["feedback_valid"] = event.feedback_valid;
+    result["host_arrival_ns"] = event.host_arrival_ns;
+    result["target_q"] = event.target_q;
+    result["dq"] = event.dq;
+  }
+  if (event.kind == EventKind::TargetSubmit || event.kind == EventKind::TargetConsume) {
+    result["update_mask"] = event.update_mask;
+    result["active_mask"] = event.active_mask;
+    result["target_arrival_ns"] = event.target_arrival_ns;
+    result["release_sequence"] = event.release_sequence;
+    result["tcp_left"] = event.pose[0];
+    result["tcp_right"] = event.pose[1];
+  } else {
+    result["q"] = event.q;
+  }
+  if (event.kind == EventKind::SDKEnqueue || event.kind == EventKind::SDKSlotReleased) {
+    result["wire_send_timestamp_ns"] = py::none();
+    result["send_semantics"] = event.simulated ? "simulated_command" :
+        event.kind == EventKind::SDKEnqueue ? "OnSetSend_accepted_pending_buffer" :
+                                             "OnClearSet_observed_slot_available";
+  }
   return result;
 }
 
@@ -102,8 +204,22 @@ PYBIND11_MODULE(_native, module) {
   // the native Pink/Pinocchio backend.  Refuse an older wheel rather than
   // silently running the old branch-selecting solver on a new adapter.
   // Version 7 makes tool_kine the shared SDK and Pink TCP definition.
-  module.attr("API_VERSION") = 7;
+  // Version 8 separates measured FK, effective targets, and trace provenance.
+  module.attr("API_VERSION") = 9;
   module.attr("IK_BACKEND") = PinkIKModel::backendName();
+  py::register_exception<RecordingTargetUnavailableError>(
+      module, "RecordingTargetUnavailableError", PyExc_RuntimeError);
+
+  // Deterministic, hardware-free validation of the exact planner settling gate.
+  py::class_<FeedbackSettling>(module, "FeedbackSettling")
+      .def(py::init<>())
+      .def_readwrite("position_tolerance", &FeedbackSettling::position_tolerance)
+      .def_readwrite("velocity_tolerance", &FeedbackSettling::velocity_tolerance)
+      .def_readwrite("duration_ns", &FeedbackSettling::duration_ns)
+      .def_readwrite("max_age_ns", &FeedbackSettling::max_age_ns)
+      .def_readwrite("min_samples", &FeedbackSettling::min_samples)
+      .def("reset", &FeedbackSettling::reset)
+      .def("update", &FeedbackSettling::update);
 
   // Hardware-free diagnostics for the exact native model used by the
   // planner.  Keeping a hardware-free FK/IK validation surface makes it
@@ -162,6 +278,11 @@ PYBIND11_MODULE(_native, module) {
       .def_readonly("tcp_left", &TianjiState::tcp_left)
       .def_readonly("tcp_right", &TianjiState::tcp_right)
       .def_readonly("timestamp_ns", &TianjiState::timestamp_ns)
+      .def_readonly("feedback_sequence", &TianjiState::feedback_sequence)
+      .def_readonly("arm_sequence", &TianjiState::arm_sequence)
+      .def_readonly("sdk_frame_serial", &TianjiState::sdk_frame_serial)
+      .def_readonly("host_arrival_ns", &TianjiState::host_arrival_ns)
+      .def_readonly("read_timestamp_ns", &TianjiState::read_timestamp_ns)
       .def_readonly("fault_code", &TianjiState::fault_code)
       .def_readonly("valid", &TianjiState::valid)
       .def("as_dict", &stateToDict);
@@ -172,6 +293,8 @@ PYBIND11_MODULE(_native, module) {
       .def_readonly("consumed_sequence", &TianjiStatus::consumed_sequence)
       .def_readonly("trajectory_sequence", &TianjiStatus::trajectory_sequence)
       .def_readonly("trajectory_done_sequence", &TianjiStatus::trajectory_done_sequence)
+      .def_readonly("trajectory_at_target", &TianjiStatus::trajectory_at_target)
+      .def_readonly("trajectory_settled", &TianjiStatus::trajectory_settled)
       .def_readonly("ik_success_count", &TianjiStatus::ik_success_count)
       .def_readonly("ik_failure_count", &TianjiStatus::ik_failure_count)
       .def_readonly("command_timeout_count", &TianjiStatus::command_timeout_count)
@@ -270,15 +393,16 @@ PYBIND11_MODULE(_native, module) {
            py::call_guard<py::gil_scoped_release>())
       .def("submit_cartesian_targets",
            [](NativeTianjiController &controller, const py::handle &left,
-              const py::handle &right, const py::handle &active) {
+              const py::handle &right, const py::handle &active, const py::handle &updated) {
              const auto left_pose = toPose(left, "left_pose");
              const auto right_pose = toPose(right, "right_pose");
              const auto mask = toMask(active);
+             const auto update_mask = toMask(updated);
              py::gil_scoped_release release;
-             return controller.submitCartesianTargets(left_pose, right_pose, mask);
+             return controller.submitCartesianTargets(left_pose, right_pose, mask, update_mask);
            },
            py::arg("left_pose"), py::arg("right_pose"),
-           py::arg("active_mask") = py::none())
+           py::arg("active_mask") = py::none(), py::arg("update_mask") = py::none())
       .def("request_joint_trajectory",
            [](NativeTianjiController &controller, const py::handle &left,
               const py::handle &right, double duration_s) {
@@ -290,8 +414,30 @@ PYBIND11_MODULE(_native, module) {
            py::arg("left_q"), py::arg("right_q"), py::arg("duration_s"))
       .def("wait_for_trajectory", &NativeTianjiController::waitForTrajectory,
            py::arg("timeout_s"), py::call_guard<py::gil_scoped_release>())
-      .def("get_state", &NativeTianjiController::getState)
+      .def("get_state", &NativeTianjiController::getState,
+           py::call_guard<py::gil_scoped_release>())
       .def("get_status", &NativeTianjiController::getStatus)
+      .def("get_recording_target", [](const NativeTianjiController &controller) {
+        RecordingTarget target;
+        {
+          py::gil_scoped_release release;
+          target = controller.getRecordingTarget();
+        }
+        return targetToDict(target);
+      })
+      .def("drain_recording_events", [](NativeTianjiController &controller) {
+        py::list result;
+        for (const auto &event : controller.drainRecordingEvents()) result.append(eventToDict(event));
+        return result;
+      })
+      .def("configure_trajectory_settling", &NativeTianjiController::configureTrajectorySettling,
+           py::arg("position_rad"), py::arg("velocity_rad_s"), py::arg("duration_s"),
+           py::arg("min_samples"), py::arg("timeout_s"), py::arg("feedback_max_age_s"))
+      .def("configure_simulated_feedback", &NativeTianjiController::configureSimulatedFeedback,
+           py::arg("response_gain"), py::arg("publish") = true)
+      .def("use_simulated_pinocchio", &NativeTianjiController::useSimulatedPinocchio,
+           py::arg("enabled") = true)
+      .def("set_recording_enabled", &NativeTianjiController::setRecordingEnabled)
       .def("cancel", &NativeTianjiController::cancel)
       .def("stop", &NativeTianjiController::stop,
            py::call_guard<py::gil_scoped_release>())

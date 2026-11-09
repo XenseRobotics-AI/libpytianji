@@ -454,6 +454,8 @@ void NativeTianjiController::startImpl() {
   last_trajectory_arrival_ns_.store(0, std::memory_order_release);
   last_command_sent_ns_.store(0, std::memory_order_release);
   trajectory_done_sequence_.store(0, std::memory_order_release);
+  trajectory_at_target_.store(false, std::memory_order_release);
+  trajectory_settled_.store(false, std::memory_order_release);
   cancel_cartesian_sequence_.store(0, std::memory_order_release);
   cancel_trajectory_sequence_.store(0, std::memory_order_release);
   ik_success_count_.store(0, std::memory_order_release);
@@ -474,16 +476,24 @@ void NativeTianjiController::startImpl() {
   trajectory_start_q_.fill(0.0);
   trajectory_target_q_.fill(0.0);
   active_cartesian_sequence_ = 0;
-  failed_cartesian_sequence_ = 0;
-  segment_start_ns_ = 0;
+  arm_segment_start_ns_ = {};
+  arm_segment_duration_ns_ = {};
+  arm_timed_out_ = {false, false};
+  submitted_target_ = CartesianTarget{};
+  cartesian_mailbox_.write(submitted_target_);
   segment_duration_ns_ = planner_period_ns_;
   segment_active_ = {false, false};
   segment_activation_hold_ = {false, false};
-  cartesian_segment_complete_ = false;
+  arm_segment_complete_ = {true, true};
   active_trajectory_seq_ = 0;
   last_started_trajectory_seq_ = 0;
   trajectory_start_ns_ = 0;
   planner_seeded_from_feedback_ = false;
+  planner_command_sequence_ = 0;
+  recording_target_ = RecordingTarget{};
+  recording_target_mailbox_.write(recording_target_);
+  settling_.reset();
+  io_state_ = TianjiState{};
   pink_ik_.reset();
   kine_ready_ = false;
   vendor_session_created_ = false;
@@ -626,7 +636,8 @@ void NativeTianjiController::startImpl() {
 
 std::uint64_t NativeTianjiController::submitCartesianTargets(
     const Pose &left_pose, const Pose &right_pose,
-    const std::array<bool, 2> &active) {
+    const std::array<bool, 2> &active,
+    const std::array<bool, 2> &updated) {
   if (!running_.load(std::memory_order_acquire)) {
     throw std::runtime_error("Tianji native controller is not running");
   }
@@ -644,26 +655,63 @@ std::uint64_t NativeTianjiController::submitCartesianTargets(
   if (!finitePose(left_pose) || !finitePose(right_pose)) {
     throw std::invalid_argument("Cartesian targets must be finite homogeneous poses");
   }
-  if (enable_workspace_check_ &&
-      ((active[0] && !poseInWorkspace(left_pose)) ||
-       (active[1] && !poseInWorkspace(right_pose)))) {
-    throw std::out_of_range("Cartesian target is outside the configured workspace");
+  // Merge updates on the producer thread so two independent arm submissions
+  // before a planner tick cannot overwrite one another. Neither the planner
+  // nor I/O thread takes this lock.
+  std::lock_guard<std::mutex> lock(target_submit_mutex_);
+  CartesianTarget target = submitted_target_;
+  RecordingTarget selected{};
+  const bool have_selected = recording_target_mailbox_.read(selected) && selected.valid;
+  const Pose poses[2] = {left_pose, right_pose};
+  const auto arrival = nowNs();
+  for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+    if (!updated[arm]) {
+      // Validation of a partial update uses the other's effective target,
+      // including a watchdog/IK hold, rather than a retired producer request.
+      if (have_selected && selected.resolved_sequence[arm] >= target.arm_sequence[arm]) {
+        target.pose[arm] = selected.pose[arm];
+        target.active[arm] = selected.active[arm];
+      }
+      continue;
+    }
+    target.pose[arm] = poses[arm];
+    target.active[arm] = active[arm];
+    target.interval_ns[arm] = target.arrival_ns[arm] && arrival > target.arrival_ns[arm]
+        ? arrival - target.arrival_ns[arm] : planner_period_ns_;
+    target.arrival_ns[arm] = arrival;
+    if (enable_workspace_check_ && active[arm] && !poseInWorkspace(poses[arm]))
+      throw std::out_of_range("Cartesian target is outside the configured workspace");
   }
-  if (enable_inter_arm_distance_check_ && active[0] && active[1] &&
-      !interArmDistanceSafe(left_pose, right_pose)) {
+  if (!updated[0] && !updated[1])
+    throw std::invalid_argument("Cartesian submission must update at least one arm");
+  if (enable_inter_arm_distance_check_ && target.active[0] && target.active[1] &&
+      !interArmDistanceSafe(target.pose[0], target.pose[1])) {
     throw std::out_of_range("Cartesian target violates the inter-arm distance limit");
   }
-  CartesianTarget target;
-  target.pose[0] = left_pose;
-  target.pose[1] = right_pose;
-  target.active = active;
-  target.arrival_ns = nowNs();
   target.sequence = next_cartesian_sequence_.fetch_add(1) + 1;
-  const auto previous = last_target_arrival_ns_.exchange(target.arrival_ns);
-  target.interval_ns = previous != 0 && target.arrival_ns > previous
-                           ? target.arrival_ns - previous
-                           : planner_period_ns_;
+  for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+    if (!updated[arm]) continue;
+    target.arm_sequence[arm] = target.sequence;
+    // A release edge must survive latest-value coalescing when re-enable
+    // arrives before the next planner tick.
+    if (!active[arm]) target.release_sequence[arm] = target.sequence;
+  }
+  submitted_target_ = target;
+  last_target_arrival_ns_.store(arrival, std::memory_order_release);
   cartesian_mailbox_.write(target);
+  RecordingEvent event{};
+  event.kind = EventKind::TargetSubmit;
+  event.timestamp_ns = arrival;
+  event.target_sequence = target.sequence;
+  event.arm_target_sequence = target.arm_sequence;
+  event.target_arrival_ns = target.arrival_ns;
+  event.release_sequence = target.release_sequence;
+  event.update_mask = updated;
+  event.active_mask = target.active;
+  event.pose[0] = target.pose[0];
+  event.pose[1] = target.pose[1];
+  event.status = (target.active[0] ? 1 : 0) | (target.active[1] ? 2 : 0);
+  recordEvent(event);
   return target.sequence;
 }
 
@@ -694,6 +742,12 @@ std::uint64_t NativeTianjiController::requestJointTrajectory(
   trajectory.duration_ns = static_cast<std::uint64_t>(
       std::llround(duration_s * 1.0e9));
   trajectory_mailbox_.write(trajectory);
+  RecordingEvent event{};
+  event.kind = EventKind::TrajectorySubmit;
+  event.timestamp_ns = trajectory.arrival_ns;
+  event.trajectory_sequence = trajectory.sequence;
+  event.q = trajectory.target;
+  recordEvent(event);
   last_trajectory_arrival_ns_.store(trajectory.arrival_ns,
                                     std::memory_order_release);
   // Targets arriving before or during Home are intentionally discarded when
@@ -786,30 +840,141 @@ void NativeTianjiController::stopImpl(bool emergency) {
 
 TianjiState NativeTianjiController::getState() const {
   TianjiState state{};
-  state_mailbox_.read(state);
-  TianjiState feedback{};
-  if (feedback_mailbox_.read(feedback)) {
-    state.q = feedback.q;
-    state.dq = feedback.dq;
-    state.fault_code = feedback.fault_code;
-    state.timestamp_ns = feedback.timestamp_ns;
-    state.valid = feedback.valid;
+  // The complete feedback sample (q, dq, serials and arrival) is copied once.
+  // Never splice a planner pose into this sample, or re-date a cached packet.
+  if (!feedback_mailbox_.read(state)) {
+    // This non-RT reader needs a coherent sample; a publication overlap
+    // alone is not a feedback failure. Keep the wait bounded as for targets.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(50);
+    do {
+      std::this_thread::yield();
+      if (feedback_mailbox_.read(state)) break;
+      if (std::chrono::steady_clock::now() >= deadline)
+        throw std::runtime_error("Tianji feedback snapshot read timed out");
+    } while (true);
+  }
+  state.read_timestamp_ns = nowNs();
+  if (state.valid) {
+    for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+      ArmVector q{};
+      std::copy_n(state.q.begin() + arm * kArmDof, kArmDof, q.begin());
+      Pose pose = identityPose();
+      if (simulate_ && !simulated_pinocchio_) {
+        pose[3] = q[0]; pose[7] = q[1]; pose[11] = q[2];
+      } else {
+        pose = feedback_fk_->forwardKinematics(arm, q);
+      }
+      (arm == 0 ? state.tcp_left : state.tcp_right) = pose;
+    }
+  }
+  TianjiState planned{};
+  if (state_mailbox_.read(planned)) {
+    state.planned_tcp_left = planned.tcp_left;
+    state.planned_tcp_right = planned.tcp_right;
   }
   JointCommand command{};
   if (command_mailbox_.read(command)) {
     state.last_command_q = command.q;
+    state.command_sequence = command.sequence;
+    state.command_target_sequence = command.source_sequence;
+    state.command_arm_target_sequence = command.arm_target_sequence;
+    state.command_timestamp_ns = command.timestamp_ns;
   }
   return state;
 }
 
+RecordingTarget NativeTianjiController::getRecordingTarget() const {
+  RecordingTarget target{};
+  if (!recording_target_mailbox_.read(target)) {
+    // SeqSlot's bounded read is appropriate for real-time consumers, which
+    // can keep their previous command and retry next tick. This non-RT label
+    // reader must instead obtain a coherent snapshot: a briefly overlapping
+    // publication is not evidence that the controller has no selected target.
+    // Yield without taking the writer lock; never substitute feedback or a
+    // stale cached label. Bound the wait so a stalled publisher remains visible.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(50);
+    do {
+      std::this_thread::yield();
+      if (recording_target_mailbox_.read(target)) break;
+      if (std::chrono::steady_clock::now() >= deadline)
+        throw RecordingTargetUnavailableError("Tianji effective target snapshot read timed out");
+    } while (true);
+  }
+  if (!target.valid)
+    throw RecordingTargetUnavailableError("Tianji effective target is not ready");
+  return target;
+}
+
+void NativeTianjiController::recordEvent(RecordingEvent event) noexcept {
+  if (!recording_enabled_.load(std::memory_order_relaxed)) return;
+  event.sequence = recording_event_sequence_.fetch_add(1) + 1;
+  event.simulated = simulate_;
+  if (!event.timestamp_ns) event.timestamp_ns = nowNs();
+  recording_events_.push(event);
+}
+
+std::vector<RecordingEvent> NativeTianjiController::drainRecordingEvents() {
+  auto events = recording_events_.drain();
+  const auto dropped = recording_events_.dropped();
+  if (dropped != reported_dropped_) {
+    RecordingEvent loss{};
+    loss.kind = EventKind::Loss;
+    loss.sequence = recording_event_sequence_.fetch_add(1) + 1;
+    loss.timestamp_ns = nowNs();
+    loss.target_sequence = dropped; // cumulative, never silently reset
+    loss.command_sequence = dropped - reported_dropped_;
+    events.push_back(loss);
+    reported_dropped_ = dropped;
+  }
+  return events;
+}
+
+void NativeTianjiController::configureTrajectorySettling(
+    double position_rad, double velocity_rad_s, double duration_s,
+    unsigned int min_samples, double timeout_s, double feedback_max_age_s) {
+  if (running_.load()) throw std::runtime_error("configure settling before start");
+  for (double value : {position_rad, velocity_rad_s, duration_s, timeout_s,
+                       feedback_max_age_s}) {
+    if (!std::isfinite(value) || value <= 0.0)
+      throw std::invalid_argument("settling thresholds must be finite and positive");
+  }
+  if (min_samples < 2 || timeout_s <= duration_s)
+    throw std::invalid_argument("settling needs >=2 samples and timeout > duration");
+  settling_.position_tolerance = position_rad;
+  settling_.velocity_tolerance = velocity_rad_s;
+  settling_.duration_ns = static_cast<std::uint64_t>(duration_s * 1e9);
+  settling_.max_age_ns = static_cast<std::uint64_t>(feedback_max_age_s * 1e9);
+  settling_.min_samples = min_samples;
+  settling_timeout_ns_ = static_cast<std::uint64_t>(timeout_s * 1e9);
+}
+
+void NativeTianjiController::configureSimulatedFeedback(double response_gain, bool publish) {
+  if (!simulate_) throw std::runtime_error("simulated feedback requires simulate=True");
+  if (!std::isfinite(response_gain) || response_gain < 0.0 || response_gain > 1.0)
+    throw std::invalid_argument("simulation response gain must be in [0, 1]");
+  simulated_response_gain_.store(response_gain);
+  simulated_publish_feedback_.store(publish);
+}
+
+void NativeTianjiController::useSimulatedPinocchio(bool enabled) {
+  if (!simulate_ || running_.load())
+    throw std::runtime_error("select simulated kinematics before simulation start");
+  simulated_pinocchio_ = enabled;
+}
+
 TianjiStatus NativeTianjiController::getStatus() const {
   TianjiStatus status{};
+  status.diagnostic_dropped = recording_events_.dropped();
   status.target_sequence = next_cartesian_sequence_.load(std::memory_order_acquire);
   status.consumed_sequence =
       consumed_sequence_.load(std::memory_order_acquire);
   status.trajectory_sequence = next_trajectory_sequence_.load(std::memory_order_acquire);
   status.trajectory_done_sequence =
       trajectory_done_sequence_.load(std::memory_order_acquire);
+  status.trajectory_at_target = trajectory_at_target_.load(std::memory_order_acquire);
+  status.trajectory_settled = trajectory_settled_.load(std::memory_order_acquire);
   status.ik_success_count = ik_success_count_.load(std::memory_order_acquire);
   status.ik_failure_count = ik_failure_count_.load(std::memory_order_acquire);
   status.command_timeout_count =
@@ -880,6 +1045,10 @@ void NativeTianjiController::setFault(int code, const char *message) noexcept {
   if (fault_code_.compare_exchange_strong(expected, code,
                                           std::memory_order_acq_rel)) {
     setFaultMessage(message);
+    RecordingEvent event{};
+    event.kind = EventKind::Fault;
+    event.status = code;
+    recordEvent(event);
   }
   startup_failed_.store(true, std::memory_order_release);
   emergency_requested_.store(true, std::memory_order_release);
@@ -966,6 +1135,11 @@ void NativeTianjiController::initializePlannerKinematics() {
   if (simulate_) {
     kine_ready_ = false;
     pink_ik_.reset();
+    feedback_fk_.reset();
+    if (simulated_pinocchio_) {
+      pink_ik_ = std::make_unique<PinkIKModel>(left_tool_kine_, right_tool_kine_);
+      feedback_fk_ = std::make_unique<PinkIKModel>(left_tool_kine_, right_tool_kine_);
+    }
     return;
   }
   // ``libKine.so`` prints every normal FK/IK call by default.  That output is
@@ -1039,6 +1213,7 @@ void NativeTianjiController::initializePlannerKinematics() {
     // SetTool call and the independent Pink FK/IK task frame.
     pink_ik_ = std::make_unique<PinkIKModel>(left_tool_kine_,
                                              right_tool_kine_);
+    feedback_fk_ = std::make_unique<PinkIKModel>(left_tool_kine_, right_tool_kine_);
   } catch (const std::exception &error) {
     throw std::runtime_error(std::string("Pink/Pinocchio Tianji model initialization failed: ") +
                              error.what());
@@ -1052,7 +1227,7 @@ Pose NativeTianjiController::fkArm(std::size_t arm,
   if (arm >= kArmCount) {
     return pose;
   }
-  if (simulate_ || !pink_ik_) {
+  if (!pink_ik_) {
     // Simulation and pre-feedback startup use a deterministic small-angle
     // model solely for state/continuity tests.  Hardware always uses the
     // same Pinocchio model as its IK so the planner's reference pose and
@@ -1176,7 +1351,7 @@ bool NativeTianjiController::solveArmIK(std::size_t arm, const Pose &target,
     status = kIkInvalidPose;
     return false;
   }
-  if (simulate_) {
+  if (simulate_ && !simulated_pinocchio_) {
     const bool ok = solveArmIKSimulated(arm, target, reference, solution);
     status = ok ? kIkOk : kIkFailed;
     return ok;
@@ -1251,12 +1426,12 @@ void NativeTianjiController::clearCartesianTargetAfterHome(
     // was queued before/during Home; Python submits a fresh target after it
     // re-anchors from the post-Home feedback snapshot.
     consumed_sequence_.store(latest.sequence, std::memory_order_release);
+    recording_target_.resolved_sequence = {latest.sequence, latest.sequence};
   }
   active_cartesian_sequence_ = 0;
-  failed_cartesian_sequence_ = 0;
   segment_active_ = {false, false};
   segment_activation_hold_ = {false, false};
-  cartesian_segment_complete_ = false;
+  arm_segment_complete_ = {true, true};
 }
 
 void NativeTianjiController::notifyTrajectoryDone(std::uint64_t sequence) noexcept {
@@ -1292,30 +1467,37 @@ void NativeTianjiController::plannerLoop() {
         segment_end_pose_[arm] = planner_pose_[arm];
       }
       planner_seeded_from_feedback_ = true;
+      recording_target_.pose[0] = planner_pose_[0];
+      recording_target_.pose[1] = planner_pose_[1];
+      recording_target_.reason = {TargetReason::StartupAnchor, TargetReason::StartupAnchor};
+      recording_target_.feedback_sequence = feedback_snapshot.feedback_sequence;
+      recording_target_.timestamp_ns = tick_start;
+      recording_target_.valid = true;
     }
 
     // Cancellation is a generation marker.  It is consumed by the planner,
     // so the Python thread never writes the command mailbox concurrently.
-    const auto cancel_cartesian =
+    auto cancel_cartesian =
         cancel_cartesian_sequence_.load(std::memory_order_acquire);
     if (cancel_cartesian != 0) {
-      if (active_cartesian_sequence_ <= cancel_cartesian) {
-        active_cartesian_sequence_ = 0;
-        failed_cartesian_sequence_ = 0;
-        cartesian_segment_complete_ = false;
-        // A cancellation is also a control hand-off.  The next Cartesian
-        // target must be seeded from fresh feedback instead of from the last
-        // command that happened to be in flight when cancel() was called.
-        segment_active_ = {false, false};
-        segment_activation_hold_ = {false, false};
-        const auto consumed = consumed_sequence_.load(std::memory_order_acquire);
-        consumed_sequence_.store(std::max(consumed, cancel_cartesian),
-                                 std::memory_order_release);
+      for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+        if (recording_target_.arm_target_sequence[arm] > cancel_cartesian) continue;
+        recording_target_.resolved_sequence[arm] = std::max(
+            recording_target_.resolved_sequence[arm], cancel_cartesian);
+        segment_active_[arm] = false;
+        segment_activation_hold_[arm] = false;
+        arm_segment_complete_[arm] = true;
+        arm_timed_out_[arm] = false;
+        recording_target_.active[arm] = false;
+        recording_target_.pose[arm] = planner_pose_[arm];
+        recording_target_.reason[arm] = TargetReason::Cancelled;
+        recording_target_.timestamp_ns = tick_start;
       }
-      if (next_cartesian_sequence_.load(std::memory_order_acquire) <=
-          cancel_cartesian) {
-        cancel_cartesian_sequence_.store(0, std::memory_order_release);
-      }
+      consumed_sequence_.store(std::max(consumed_sequence_.load(), cancel_cartesian));
+      // Retired per-arm generations remain in RecordingTarget after the
+      // request marker clears, so pending Python labels cannot resurrect it.
+      cancel_cartesian_sequence_.compare_exchange_strong(
+          cancel_cartesian, 0);
     }
     const auto cancel_trajectory =
         cancel_trajectory_sequence_.load(std::memory_order_acquire);
@@ -1405,6 +1587,7 @@ void NativeTianjiController::plannerLoop() {
         }
       }
       trajectory_start_ns_ = tick_start;
+      settling_.reset();
       const auto requested_ns = static_cast<std::uint64_t>(
           std::llround(std::max(
                            static_cast<double>(planner_period_ns_) / 1.0e9,
@@ -1425,6 +1608,9 @@ void NativeTianjiController::plannerLoop() {
     command.q = planner_q_;
     command.timestamp_ns = tick_start;
     command.source_sequence = 0;
+    command.sequence = ++planner_command_sequence_;
+    command.feedback_sequence = feedback_snapshot.feedback_sequence;
+    command.trajectory_sequence = active_trajectory_seq_;
     command.hold = false;
 
     if (in_home) {
@@ -1437,9 +1623,39 @@ void NativeTianjiController::plannerLoop() {
                        progress * (trajectory_target_q_[i] - trajectory_start_q_[i]);
       }
       planner_q_ = command.q;
-      if (alpha >= 1.0 - 1.0e-9) {
+      double position_error = 0.0;
+      double velocity = 0.0;
+      for (std::size_t i = 0; i < kJointCount; ++i) {
+        position_error = std::max(position_error,
+            std::abs(feedback_snapshot.q[i] - trajectory_target_q_[i]));
+        velocity = std::max(velocity, std::abs(feedback_snapshot.dq[i]));
+      }
+      bool fresh = have_feedback && feedback_snapshot.valid &&
+          allFinite(feedback_snapshot.q) && allFinite(feedback_snapshot.dq);
+      for (const auto arrival : feedback_snapshot.host_arrival_ns)
+        fresh = fresh && arrival && tick_start >= arrival && tick_start - arrival <= settling_.max_age_ns;
+      const bool at_target = fresh && position_error <= settling_.position_tolerance &&
+          velocity <= settling_.velocity_tolerance;
+      const bool settled = settling_.update(tick_start, feedback_snapshot.arm_sequence,
+          feedback_snapshot.host_arrival_ns, fresh, position_error, velocity);
+      const bool completed = alpha >= 1.0 - 1.0e-9;
+      RecordingEvent precision{};
+      precision.kind = completed ? EventKind::TrajectoryCompleted : EventKind::TrajectoryPrecision;
+      precision.trajectory_sequence = active_trajectory_seq_;
+      precision.feedback_sequence = feedback_snapshot.feedback_sequence;
+      precision.host_arrival_ns = feedback_snapshot.host_arrival_ns;
+      precision.q = feedback_snapshot.q;
+      precision.dq = feedback_snapshot.dq;
+      precision.target_q = trajectory_target_q_;
+      precision.at_target = at_target;
+      precision.settled = settled;
+      precision.feedback_valid = fresh;
+      recordEvent(precision);
+      if (completed) {
         command.q = trajectory_target_q_;
         planner_q_ = command.q;
+        trajectory_at_target_.store(at_target, std::memory_order_release);
+        trajectory_settled_.store(settled, std::memory_order_release);
         notifyTrajectoryDone(active_trajectory_seq_);
         clearCartesianTargetAfterHome(
             home_started_target_sequence_.load(std::memory_order_acquire));
@@ -1448,216 +1664,188 @@ void NativeTianjiController::plannerLoop() {
         mode_.store(ControllerMode::Streaming, std::memory_order_release);
         active_trajectory_seq_ = 0;
       }
-      // ``tcp_left`` / ``tcp_right`` are published from ``planner_pose_``.
-      // Keep them synchronized with the joint trajectory instead of leaving
-      // the Cartesian state at the pose where Home started.  Python uses this
-      // state to re-anchor Pico4 after reset; publishing the stale start pose
-      // makes the next enable command drive the arm back before reset.
+      // Maintain the planned pose and selected command target through Home.
+      // Public tcp_left/tcp_right and post-reset re-anchoring instead use FK
+      // of the coherent measured snapshot in getState().
       for (std::size_t arm = 0; arm < kArmCount; ++arm) {
         ArmVector trajectory_arm{};
         for (std::size_t joint = 0; joint < kArmDof; ++joint) {
           trajectory_arm[joint] = planner_q_[arm * kArmDof + joint];
         }
         planner_pose_[arm] = fkArm(arm, trajectory_arm);
+        recording_target_.pose[arm] = planner_pose_[arm];
+        recording_target_.reason[arm] = TargetReason::Trajectory;
+        recording_target_.resolved_sequence[arm] = next_cartesian_sequence_.load();
+        recording_target_.active[arm] = false;
+        arm_segment_complete_[arm] = true;
+        arm_timed_out_[arm] = false;
       }
+      recording_target_.feedback_sequence = feedback_snapshot.feedback_sequence;
+      recording_target_.timestamp_ns = tick_start;
     } else {
       CartesianTarget target{};
       const bool have_target = readLatestTarget(target);
-      if (have_target && target.sequence > consumed_sequence_.load(
-                                          std::memory_order_acquire) &&
-          target.sequence > cancel_cartesian_sequence_.load(
-                                 std::memory_order_acquire)) {
-        if (target.sequence > active_cartesian_sequence_) {
-          // A fresh producer sample clears the previous watchdog episode.  A
-          // later timeout will increment the counter exactly once until a new
-          // sample is observed.
-          command_timed_out_.store(false, std::memory_order_release);
-          // Measure fresh producer arrival intervals, not VR timestamps.  The
-          // Python BiPico4 loop does not submit unchanged timestamped packets,
-          // so this is the actual VR waypoint interval: an early waypoint gets
-          // a shorter segment and a late waypoint gets a longer one.  Keep a
-          // native-period floor for the impossible/too-fast case.
-          double measured = std::max(
-              static_cast<double>(planner_period_ns_) / 1.0e9,
-              static_cast<double>(target.interval_ns) / 1.0e9);
-          // Snapshot the previous active state before updating this segment.
-          // An inactive->active transition is a control hand-off: the first
-          // active sample is consumed as a measured-position anchor and must
-          // not be interpreted as a request to move to a stale hand pose.
-          const auto was_active = segment_active_;
-          std::array<bool, 2> activation_hold{{false, false}};
-          // An inactive -> active edge means that control has just been
-          // re-enabled (or that a communication gap was recovered).  Do not
-          // let the old planner command become the first command after that
-          // hand-off: re-anchor the affected arm to the newest measured q and
-          // its FK pose before constructing the interpolation segment.  This
-          // is the native counterpart of the Pico4 adapter's re-anchor and
-          // closes the stale-target path that could move an arm as the enable
-          // pedal was pressed.
-          bool reanchor_failed = false;
-          for (std::size_t arm = 0; arm < kArmCount; ++arm) {
-            if (target.active[arm] && !was_active[arm]) {
-              activation_hold[arm] = true;
-              bool measured_ok = have_feedback && feedback_snapshot.valid &&
-                                 allFinite(feedback_snapshot.q);
-              ArmVector measured_arm{};
-              if (measured_ok) {
-                for (std::size_t joint = 0; joint < kArmDof; ++joint) {
-                  measured_arm[joint] =
-                      feedback_snapshot.q[arm * kArmDof + joint];
-                }
-                measured_ok = jointWithinLimits(arm, measured_arm) &&
-                              j67WithinLimits(arm, measured_arm);
-              }
-              if (measured_ok) {
-                for (std::size_t joint = 0; joint < kArmDof; ++joint) {
-                  planner_q_[arm * kArmDof + joint] = measured_arm[joint];
-                }
-                planner_pose_[arm] = fkArm(arm, measured_arm);
-              } else {
-                reanchor_failed = true;
-              }
-            }
-          }
-          for (std::size_t arm = 0; arm < kArmCount; ++arm) {
-            segment_start_pose_[arm] = planner_pose_[arm];
-            // Keep an activation-edge arm exactly at its freshly measured
-            // pose for one segment.  The next producer waypoint is then the
-            // first sample allowed to generate Cartesian motion.
-            segment_end_pose_[arm] =
-                activation_hold[arm] ? planner_pose_[arm] : target.pose[arm];
-            if (!target.active[arm]) {
-              continue;
-            }
-            if (activation_hold[arm]) {
-              continue;
-            }
-            const double distance = poseTranslationDistance(
-                segment_start_pose_[arm], segment_end_pose_[arm]);
-            const double angle = poseAngularDistance(segment_start_pose_[arm],
-                                                     segment_end_pose_[arm]);
-            measured = std::max(measured,
-                                distance / max_tcp_linear_velocity_m_s_);
-            measured = std::max(measured,
-                                angle / max_tcp_angular_velocity_rad_s_);
-          }
-          segment_duration_ns_ = std::max<std::uint64_t>(
-              planner_period_ns_, static_cast<std::uint64_t>(
-                                       std::llround(measured * 1.0e9)));
-          segment_start_ns_ = tick_start;
-          active_cartesian_sequence_ = target.sequence;
-          failed_cartesian_sequence_ = 0;
-          cartesian_segment_complete_ = false;
-          segment_active_ = target.active;
-          segment_activation_hold_ = activation_hold;
-          if (reanchor_failed) {
-            // Holding the previous safe command is preferable to guessing a
-            // seed when feedback disappeared exactly at an enable edge.  A
-            // later waypoint will retry after the I/O watchdog has recovered.
-            // Keep the edge inactive so that retrying that later waypoint
-            // performs the feedback re-anchor again.
-            segment_active_ = {false, false};
-            segment_activation_hold_ = {false, false};
-            failed_cartesian_sequence_ = target.sequence;
-          }
-          for (std::size_t arm = 0; arm < kArmCount; ++arm) {
-            if (!target.active[arm]) {
-              segment_start_pose_[arm] = planner_pose_[arm];
-              segment_end_pose_[arm] = planner_pose_[arm];
-            }
+      std::array<bool, 2> updated{};
+      bool reanchor_failed = false;
+      for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+        if (!have_target || target.arm_sequence[arm] <= recording_target_.resolved_sequence[arm])
+          continue;
+        updated[arm] = true;
+        const bool gap_expired = segment_active_[arm] && recording_target_.arrival_ns[arm] &&
+            target.arrival_ns[arm] > recording_target_.arrival_ns[arm] + command_timeout_ns_;
+        if (gap_expired && !arm_timed_out_[arm]) command_timeout_count_.fetch_add(1);
+        arm_timed_out_[arm] = false;
+        const bool activation = target.active[arm] && (!segment_active_[arm] || gap_expired ||
+            target.release_sequence[arm] > recording_target_.resolved_sequence[arm]);
+        bool measured_ok = true;
+        if (activation) {
+          measured_ok = have_feedback && feedback_snapshot.valid && allFinite(feedback_snapshot.q);
+          ArmVector measured{};
+          for (std::size_t joint = 0; joint < kArmDof; ++joint)
+            measured[joint] = feedback_snapshot.q[arm * kArmDof + joint];
+          measured_ok = measured_ok && jointWithinLimits(arm, measured) && j67WithinLimits(arm, measured);
+          if (measured_ok) {
+            for (std::size_t joint = 0; joint < kArmDof; ++joint)
+              planner_q_[arm * kArmDof + joint] = measured[joint];
+            planner_pose_[arm] = fkArm(arm, measured);
           }
         }
-        if (target.sequence == failed_cartesian_sequence_ ||
-            cartesian_segment_complete_) {
-          command.hold = true;
-        } else {
-          const double elapsed = static_cast<double>(
-              tick_start - segment_start_ns_) / 1.0e9;
-          const double alpha = clamp01(
-              (elapsed + static_cast<double>(planner_period_ns_) / 1.0e9) /
-              (static_cast<double>(std::max<std::uint64_t>(1, segment_duration_ns_)) /
-               1.0e9));
-          const Pose left_pose = interpolatePose(segment_start_pose_[0],
-                                                 segment_end_pose_[0], alpha);
-          const Pose right_pose = interpolatePose(segment_start_pose_[1],
-                                                  segment_end_pose_[1], alpha);
-          const ArmVector left_ref{planner_q_[0], planner_q_[1], planner_q_[2],
-                                   planner_q_[3], planner_q_[4], planner_q_[5],
-                                   planner_q_[6]};
-          const ArmVector right_ref{planner_q_[7], planner_q_[8], planner_q_[9],
-                                    planner_q_[10], planner_q_[11], planner_q_[12],
-                                    planner_q_[13]};
-          ArmVector left_solution = left_ref;
-          ArmVector right_solution = right_ref;
-          int left_status = kIkOk;
-          int right_status = kIkOk;
-          const bool left_ok = !segment_active_[0] ||
-                               segment_activation_hold_[0] ||
-                               solveArmIK(0, left_pose, left_ref, left_solution,
-                                          left_status);
-          const bool right_ok = !segment_active_[1] ||
-                                segment_activation_hold_[1] ||
-                                solveArmIK(1, right_pose, right_ref,
-                                           right_solution, right_status);
-          last_ik_status_.store(left_ok && right_ok ? kIkOk
-                                                     : (left_ok ? right_status
-                                                                 : left_status),
-                                std::memory_order_release);
-          if (!left_ok || !right_ok) {
-            ik_failure_count_.fetch_add(1, std::memory_order_acq_rel);
-            failed_cartesian_sequence_ = target.sequence;
-            command.hold = true;
-          } else {
-            ik_success_count_.fetch_add(1, std::memory_order_acq_rel);
-            for (std::size_t i = 0; i < kArmDof; ++i) {
-              command.q[i] = left_solution[i];
-              command.q[kArmDof + i] = right_solution[i];
-            }
-            planner_q_ = command.q;
-            planner_pose_[0] = fkArm(0, left_solution);
-            planner_pose_[1] = fkArm(1, right_solution);
-            command.source_sequence = target.sequence;
-            if (alpha >= 1.0 - 1.0e-9) {
-              consumed_sequence_.store(target.sequence,
-                                       std::memory_order_release);
-              cartesian_segment_complete_ = true;
-              mode_.store(ControllerMode::Hold, std::memory_order_release);
-            } else if (mode_.load(std::memory_order_acquire) !=
-                       ControllerMode::Fault) {
-              mode_.store(ControllerMode::Streaming,
-                          std::memory_order_release);
-            }
-          }
-        }
-      } else {
-        command.hold = true;
+        reanchor_failed = reanchor_failed || !measured_ok;
+        segment_active_[arm] = target.active[arm] && measured_ok;
+        segment_activation_hold_[arm] = activation && measured_ok;
+        segment_start_pose_[arm] = planner_pose_[arm];
+        segment_end_pose_[arm] = !segment_active_[arm] || activation
+            ? planner_pose_[arm] : target.pose[arm];
+        double duration = std::max(planner_period_ns_, target.interval_ns[arm]) / 1.0e9;
+        duration = std::max(duration, poseTranslationDistance(segment_start_pose_[arm],
+            segment_end_pose_[arm]) / max_tcp_linear_velocity_m_s_);
+        duration = std::max(duration, poseAngularDistance(segment_start_pose_[arm],
+            segment_end_pose_[arm]) / max_tcp_angular_velocity_rad_s_);
+        arm_segment_duration_ns_[arm] = std::max(planner_period_ns_,
+            static_cast<std::uint64_t>(std::llround(duration * 1.0e9)));
+        arm_segment_start_ns_[arm] = tick_start;
+        arm_segment_complete_[arm] = !segment_active_[arm] || activation;
+        recording_target_.pose[arm] = segment_end_pose_[arm];
+        recording_target_.reason[arm] = !measured_ok ? TargetReason::IKRejected :
+            activation ? TargetReason::EnableAnchor :
+            target.active[arm] ? TargetReason::Target : TargetReason::Held;
+        recording_target_.arm_target_sequence[arm] = target.arm_sequence[arm];
+        recording_target_.resolved_sequence[arm] = target.arm_sequence[arm];
+        recording_target_.release_sequence[arm] = target.release_sequence[arm];
+        recording_target_.arrival_ns[arm] = target.arrival_ns[arm];
+        recording_target_.active[arm] = segment_active_[arm];
+      }
+      if (updated[0] || updated[1]) {
+        active_cartesian_sequence_ = target.sequence;
+        recording_target_.target_sequence = target.sequence;
+        recording_target_.feedback_sequence = feedback_snapshot.feedback_sequence;
+        recording_target_.timestamp_ns = tick_start;
+        RecordingEvent event{};
+        event.kind = EventKind::TargetConsume;
+        event.target_sequence = target.sequence;
+        event.arm_target_sequence = recording_target_.arm_target_sequence;
+        event.target_arrival_ns = recording_target_.arrival_ns;
+        event.release_sequence = recording_target_.release_sequence;
+        event.update_mask = updated;
+        event.active_mask = segment_active_;
+        event.feedback_sequence = feedback_snapshot.feedback_sequence;
+        event.pose[0] = recording_target_.pose[0];
+        event.pose[1] = recording_target_.pose[1];
+        event.status = reanchor_failed ? -1 :
+            (segment_activation_hold_[0] ? 1 : 0) | (segment_activation_hold_[1] ? 2 : 0);
+        recordEvent(event);
       }
 
-      const auto last_arrival = last_target_arrival_ns_.load(std::memory_order_acquire);
-      const bool input_timed_out =
-          last_arrival != 0 && tick_start > last_arrival + command_timeout_ns_;
-      if (input_timed_out) {
-        bool was_timed_out = command_timed_out_.exchange(
-            true, std::memory_order_acq_rel);
-        if (!was_timed_out) {
+      // Each arm's watchdog uses only that arm's original submission time.
+      // A right update neither restarts nor keeps a stale left target alive.
+      for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+        const auto arrival = recording_target_.arrival_ns[arm];
+        if (segment_active_[arm] && arrival && tick_start > arrival + command_timeout_ns_) {
+          arm_timed_out_[arm] = true;
           command_timeout_count_.fetch_add(1, std::memory_order_acq_rel);
-        }
-        command.q = planner_q_;
-        command.hold = true;
-        // Treat a timeout as an implicit release.  If input resumes after a
-        // network/producer gap, the first new active target will therefore
-        // take the measured-feedback re-anchor path above rather than
-        // continuing a stale Cartesian segment.
-        segment_active_ = {false, false};
-        segment_activation_hold_ = {false, false};
-        cartesian_segment_complete_ = false;
-        if (mode_.load(std::memory_order_acquire) != ControllerMode::Fault) {
-          mode_.store(ControllerMode::Hold, std::memory_order_release);
+          segment_active_[arm] = false;
+          segment_activation_hold_[arm] = false;
+          arm_segment_complete_[arm] = true;
+          recording_target_.active[arm] = false;
+          recording_target_.pose[arm] = planner_pose_[arm];
+          recording_target_.reason[arm] = TargetReason::WatchdogHold;
+          recording_target_.timestamp_ns = tick_start;
         }
       }
+      command_timed_out_.store(arm_timed_out_[0] || arm_timed_out_[1], std::memory_order_release);
+      command.q = planner_q_;
+      bool moving = false;
+      bool ik_failed = reanchor_failed;
+      std::array<bool, 2> completed = arm_segment_complete_;
+      Pose next_pose[2] = {planner_pose_[0], planner_pose_[1]};
+      for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+        if (!segment_active_[arm] || arm_segment_complete_[arm]) continue;
+        moving = true;
+        const double alpha = clamp01(static_cast<double>(
+            tick_start - arm_segment_start_ns_[arm] + planner_period_ns_) /
+            static_cast<double>(arm_segment_duration_ns_[arm]));
+        const Pose pose = interpolatePose(segment_start_pose_[arm], segment_end_pose_[arm], alpha);
+        ArmVector reference{}, solution{};
+        for (std::size_t joint = 0; joint < kArmDof; ++joint)
+          reference[joint] = planner_q_[arm * kArmDof + joint];
+        int status = kIkOk;
+        if (!solveArmIK(arm, pose, reference, solution, status)) {
+          ik_failed = true;
+          last_ik_status_.store(status, std::memory_order_release);
+          break;
+        }
+        for (std::size_t joint = 0; joint < kArmDof; ++joint)
+          command.q[arm * kArmDof + joint] = solution[joint];
+        next_pose[arm] = fkArm(arm, solution);
+        completed[arm] = alpha >= 1.0 - 1.0e-9;
+      }
+      if (ik_failed) {
+        // Keep the existing coupled safety policy: either IK rejection holds
+        // both arms, until a fresh per-arm target is accepted.
+        ik_failure_count_.fetch_add(1, std::memory_order_acq_rel);
+        command.q = planner_q_;
+        command.hold = true;
+        arm_segment_complete_ = {true, true};
+        for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+          recording_target_.pose[arm] = planner_pose_[arm];
+          recording_target_.reason[arm] = TargetReason::IKRejected;
+        }
+        recording_target_.timestamp_ns = tick_start;
+      } else {
+        if (moving) {
+          ik_success_count_.fetch_add(1, std::memory_order_acq_rel);
+          last_ik_status_.store(kIkOk, std::memory_order_release);
+        }
+        planner_q_ = command.q;
+        planner_pose_[0] = next_pose[0];
+        planner_pose_[1] = next_pose[1];
+        arm_segment_complete_ = completed;
+        command.hold = !moving;
+      }
+      const bool complete = arm_segment_complete_[0] && arm_segment_complete_[1];
+      if (complete) consumed_sequence_.store(
+          std::max(consumed_sequence_.load(), active_cartesian_sequence_), std::memory_order_release);
+      if (mode_.load(std::memory_order_acquire) != ControllerMode::Fault)
+        mode_.store(complete ? ControllerMode::Hold : ControllerMode::Streaming, std::memory_order_release);
     }
     command.timestamp_ns = tick_start;
+    command.source_sequence = recording_target_.target_sequence;
+    command.arm_target_sequence = recording_target_.arm_target_sequence;
+    recording_target_mailbox_.write(recording_target_);
     publishCommand(command);
+    RecordingEvent command_event{};
+    command_event.kind = EventKind::PlannerCommand;
+    command_event.timestamp_ns = tick_start;
+    command_event.end_timestamp_ns = nowNs();
+    command_event.target_sequence = command.source_sequence;
+    command_event.arm_target_sequence = command.arm_target_sequence;
+    command_event.command_sequence = command.sequence;
+    command_event.feedback_sequence = command.feedback_sequence;
+    command_event.trajectory_sequence = command.trajectory_sequence;
+    command_event.q = command.q;
+    command_event.status = last_ik_status_.load();
+    command_event.hold = command.hold;
+    recordEvent(command_event);
     // The first planner command is a measured-position hold.  Only after it
     // has been published may the I/O thread consume the command mailbox;
     // before this point it mirrors its own measured feedback instead of the
@@ -1697,39 +1885,64 @@ void NativeTianjiController::plannerLoop() {
 }
 
 void NativeTianjiController::updateHardwareState(std::uint64_t now_ns) {
+  const auto read_start_ns = nowNs();
   DCSS dcss{};
   if (!OnGetBuf(&dcss)) {
     setFault(10, "Marvin SDK OnGetBuf failed");
     return;
   }
-  TianjiState feedback{};
-  feedback.timestamp_ns = now_ns;
+  now_ns = nowNs(); // observed arrival after the SDK snapshot, not the polling tick
+  TianjiState feedback = io_state_;
   feedback.valid = true;
   int error = 0;
+  bool advanced = false;
   for (std::size_t arm = 0; arm < kArmCount; ++arm) {
     error = std::max(error, static_cast<int>(dcss.m_State[arm].m_ERRCode));
     const int serial = dcss.m_Out[arm].m_OutFrameSerial;
-    if (serial > 0 && serial != io_feedback_serial_[arm]) {
+    if (serial >= 0 && (serial != io_state_.sdk_frame_serial[arm] ||
+                       io_state_.arm_sequence[arm] == 0)) {
+      advanced = true;
+      feedback.arm_sequence[arm]++;
+      feedback.sdk_frame_serial[arm] = serial;
+      feedback.host_arrival_ns[arm] = now_ns;
       io_feedback_serial_[arm] = serial;
       io_feedback_stable_frames_[arm] =
           std::min<unsigned int>(io_feedback_stable_frames_[arm] + 1U,
                                  kRequiredFreshFeedbackFrames);
       io_feedback_change_ns_[arm] = now_ns;
-    }
-    for (std::size_t joint = 0; joint < kArmDof; ++joint) {
-      const double q_deg = dcss.m_Out[arm].m_FB_Joint_Pos[joint];
-      const double dq_deg = dcss.m_Out[arm].m_FB_Joint_Vel[joint];
-      if (!finiteValue(q_deg) || !finiteValue(dq_deg)) {
-        setFault(11, "Marvin SDK returned NaN/Inf joint feedback");
-        return;
+      for (std::size_t joint = 0; joint < kArmDof; ++joint) {
+        const double q_deg = dcss.m_Out[arm].m_FB_Joint_Pos[joint];
+        const double dq_deg = dcss.m_Out[arm].m_FB_Joint_Vel[joint];
+        if (!finiteValue(q_deg) || !finiteValue(dq_deg)) {
+          setFault(11, "Marvin SDK returned NaN/Inf joint feedback");
+          return;
+        }
+        feedback.q[arm * kArmDof + joint] = q_deg * kDegToRad;
+        feedback.dq[arm * kArmDof + joint] = dq_deg * kDegToRad;
+        io_feedback_q_[arm * kArmDof + joint] = feedback.q[arm * kArmDof + joint];
+        io_feedback_dq_[arm * kArmDof + joint] = feedback.dq[arm * kArmDof + joint];
       }
-      feedback.q[arm * kArmDof + joint] = q_deg * kDegToRad;
-      feedback.dq[arm * kArmDof + joint] = dq_deg * kDegToRad;
-      io_feedback_q_[arm * kArmDof + joint] = feedback.q[arm * kArmDof + joint];
-      io_feedback_dq_[arm * kArmDof + joint] = feedback.dq[arm * kArmDof + joint];
     }
   }
   feedback.fault_code = error;
+  feedback.valid = feedback.arm_sequence[0] > 0 && feedback.arm_sequence[1] > 0 && error == 0;
+  if (advanced) {
+    feedback.feedback_sequence++;
+    feedback.timestamp_ns = now_ns;
+    RecordingEvent event{};
+    event.kind = EventKind::Feedback;
+    event.timestamp_ns = now_ns;
+    event.read_start_timestamp_ns = read_start_ns;
+    event.end_timestamp_ns = now_ns;
+    event.feedback_sequence = feedback.feedback_sequence;
+    event.sdk_frame_serial = feedback.sdk_frame_serial;
+    event.host_arrival_ns = feedback.host_arrival_ns;
+    event.q = feedback.q;
+    event.dq = feedback.dq;
+    event.status = error;
+    recordEvent(event);
+  }
+  io_state_ = feedback;
   feedback_mailbox_.write(feedback);
   if (!feedback_ready_.exchange(true, std::memory_order_acq_rel)) {
     // Keep the I/O-side fallback command anchored to the actual measured
@@ -1764,20 +1977,35 @@ void NativeTianjiController::updateHardwareState(std::uint64_t now_ns) {
 
 void NativeTianjiController::updateSimulatedState(const JointCommand &command,
                                                   std::uint64_t now_ns) {
+  if (!simulated_publish_feedback_.load()) return;
   // A first-order state mirror gives tests deterministic feedback without
   // adding a second timing source.  Hardware never enters this branch.
   for (std::size_t i = 0; i < kJointCount; ++i) {
     const double error = command.q[i] - io_feedback_q_[i];
-    io_feedback_dq_[i] = error * static_cast<double>(io_hz_);
-    io_feedback_q_[i] += error * 0.25;
+    const double step = error * simulated_response_gain_.load();
+    io_feedback_dq_[i] = step * static_cast<double>(io_hz_);
+    io_feedback_q_[i] += step;
   }
   TianjiState feedback{};
   feedback.q = io_feedback_q_;
   feedback.dq = io_feedback_dq_;
   feedback.timestamp_ns = now_ns;
+  feedback.feedback_sequence = io_state_.feedback_sequence + 1;
+  feedback.arm_sequence.fill(feedback.feedback_sequence);
+  feedback.sdk_frame_serial.fill(0); // no vendor packet in simulation
+  feedback.host_arrival_ns.fill(now_ns);
   feedback.valid = true;
   feedback.fault_code = 0;
+  io_state_ = feedback;
   feedback_mailbox_.write(feedback);
+  RecordingEvent event{};
+  event.kind = EventKind::Feedback;
+  event.timestamp_ns = now_ns;
+  event.feedback_sequence = feedback.feedback_sequence;
+  event.host_arrival_ns = feedback.host_arrival_ns;
+  event.q = feedback.q;
+  event.dq = feedback.dq;
+  recordEvent(event);
   feedback_ready_.store(true, std::memory_order_release);
 }
 
@@ -1786,6 +2014,8 @@ void NativeTianjiController::ioLoop() {
   bool setup_ok = true;
   constexpr std::uint64_t kStartupTimeoutNs = 3'000'000'000ULL;
   constexpr std::uint64_t kCommandSlotTimeoutNs = 100'000'000ULL;
+  RecordingEvent pending_sdk_event{};
+  bool sdk_slot_pending = false;
 
   // Configure Marvin's process-side logger before OnLinkTo starts its
   // asynchronous timer callback.  The SDK enables this logger by default and
@@ -1811,6 +2041,13 @@ void NativeTianjiController::ioLoop() {
   auto wait_for_command_slot = [&](std::uint64_t deadline_ns) -> bool {
     while (!stop_requested_.load(std::memory_order_acquire)) {
       if (OnClearSet()) {
+        if (sdk_slot_pending) {
+          pending_sdk_event.kind = EventKind::SDKSlotReleased;
+          pending_sdk_event.timestamp_ns = nowNs();
+          pending_sdk_event.end_timestamp_ns = 0;
+          recordEvent(pending_sdk_event);
+          sdk_slot_pending = false;
+        }
         return true;
       }
       if (nowNs() >= deadline_ns) {
@@ -1822,7 +2059,8 @@ void NativeTianjiController::ioLoop() {
   };
 
   auto send_joint_command = [&](const JointVector &q,
-                                std::uint64_t timeout_ns) -> bool {
+                                std::uint64_t timeout_ns,
+                                const JointCommand *source = nullptr) -> bool {
     const auto deadline = nowNs() + timeout_ns;
     while (!stop_requested_.load(std::memory_order_acquire)) {
       if (!wait_for_command_slot(deadline)) {
@@ -1834,8 +2072,24 @@ void NativeTianjiController::ioLoop() {
         left[i] = q[i] * kRadToDeg;
         right[i] = q[kArmDof + i] * kRadToDeg;
       }
-      if (OnSetJointCmdPos_A(left) && OnSetJointCmdPos_B(right) &&
-          OnSetSend()) {
+      RecordingEvent event{};
+      event.kind = EventKind::SDKEnqueue;
+      event.timestamp_ns = nowNs();
+      event.q = q;
+      if (source) {
+        event.target_sequence = source->source_sequence;
+        event.arm_target_sequence = source->arm_target_sequence;
+        event.command_sequence = source->sequence;
+        event.feedback_sequence = source->feedback_sequence;
+        event.trajectory_sequence = source->trajectory_sequence;
+      }
+      const bool accepted = OnSetJointCmdPos_A(left) && OnSetJointCmdPos_B(right) && OnSetSend();
+      event.end_timestamp_ns = nowNs();
+      event.status = accepted ? 1 : -1;
+      recordEvent(event);
+      if (accepted) {
+        pending_sdk_event = event;
+        sdk_slot_pending = true;
         return true;
       }
       // A partial append is discarded on the next iteration.  This is safe
@@ -2211,6 +2465,15 @@ void NativeTianjiController::ioLoop() {
         // session failures when a Pink/Pinocchio IK waypoint is briefly invalid.
         command.q = io_last_sent_q_;
         command.hold = true;
+        RecordingEvent event{};
+        event.kind = EventKind::IOSafetyHold;
+        event.target_sequence = command.source_sequence;
+        event.arm_target_sequence = command.arm_target_sequence;
+        event.command_sequence = command.sequence;
+        event.feedback_sequence = command.feedback_sequence;
+        event.q = command.q;
+        event.status = -3;
+        recordEvent(event);
       }
     }
     if (simulate_) {
@@ -2225,7 +2488,18 @@ void NativeTianjiController::ioLoop() {
         // stream through the hard safety path below.
         sent = send_joint_command(command.q,
                                   std::max<std::uint64_t>(command_period_ns_,
-                                                          kCommandSlotTimeoutNs));
+                                                          kCommandSlotTimeoutNs), &command);
+      } else {
+        RecordingEvent event{};
+        event.kind = EventKind::SDKEnqueue;
+        event.target_sequence = command.source_sequence;
+        event.arm_target_sequence = command.arm_target_sequence;
+        event.command_sequence = command.sequence;
+        event.feedback_sequence = command.feedback_sequence;
+        event.trajectory_sequence = command.trajectory_sequence;
+        event.q = command.q;
+        event.status = 1;
+        recordEvent(event);
       }
       if (!sent) {
         setFault(12, "Marvin SDK joint command transaction failed");

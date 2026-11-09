@@ -422,12 +422,10 @@ PinkPose PinkIKModel::forwardKinematicsUnlocked(
   }
   auto &model = arms_[arm]->model;
   auto &data = arms_[arm]->data;
-  Vector7 values = toEigen(q);
-  for (int index = 0; index < 7; ++index) {
-    values[index] = std::clamp(values[index],
-                                arms_[arm]->lower[static_cast<std::size_t>(index)],
-                                arms_[arm]->upper[static_cast<std::size_t>(index)]);
-  }
+  // FK describes the supplied configuration, including measured excursions
+  // beyond control limits. Clamping here would fabricate a different TCP.
+  // Candidate limits remain enforced in solveUnlocked and controller safety.
+  const Vector7 values = toEigen(q);
   update(model, data, values);
   return poseToArray(data.oMf[arms_[arm]->tcp_frame]);
 }

@@ -150,3 +150,64 @@ definition for both Marvin `SetTool` and the native Pink/Pinocchio FK/IK
 frame. The convention is flange-relative
 `[x_mm, y_mm, z_mm, A_deg, B_deg, C_deg]`, with
 `R = Rz(C) * Ry(B) * Rx(A)`. A zero vector selects the factory flange center.
+
+### Recording contract (native API 9)
+
+`get_state().as_dict()` returns measured `q`, `dq` and TCP computed by the
+independent Pinocchio model from that same feedback snapshot. Feedback FK does
+not clamp measured joints; command safety limits remain enforced by the planner.
+An independent FK context keeps Python reads from contending with planner IK.
+`planned_tcp_left/right` and `last_command_q` are separate command diagnostics.
+Each arm retains its SDK frame serial, host observation time and local generation;
+re-reading a cached SDK packet advances none of these. SDK capture timestamps
+are unavailable (`source_timestamp_ns=None`). `host_arrival_ns` means first native
+observation of a new serial, not hardware capture or network arrival time.
+
+`get_recording_target()` returns selected Cartesian targets and per-arm reasons:
+startup/enable anchor, target, held, watchdog hold, IK rejection, cancellation or
+trajectory. The LeRobot `complete_record_action(action=None)` retains accepted
+per-side pending targets across duplicate recorder rows until native selection
+or an explicit superseding transition. `arm_target_sequence` identifies each
+side's selection; `resolved_sequence` retires pending targets on selection,
+cancellation or Home. Submission and selection remain asynchronous. Reset-only
+measured-action shifting remains recorder-owned.
+
+`submit_cartesian_targets(left, right, active_mask, update_mask)` merges only the
+updated sides, including two submissions before a planner tick. The omitted
+`update_mask` defaults to both sides for compatibility with direct native callers.
+An unchanged side keeps its target ID, arrival time, interpolation and watchdog;
+`active_mask=False` on an updated side is an explicit release. Each side expires
+independently. The Python adapter requires API 9, filters source freshness by
+controlled robot side, and submits pedal releases explicitly. Target events and
+command/SDK events carry `arm_target_sequence` for per-side trace association.
+
+Tracing is disabled by default. The Python recorder calls
+`begin_recording_diagnostics()` / `end_recording_diagnostics()` around each segment;
+direct native consumers use `set_recording_enabled(bool)` and
+`drain_recording_events()`. The fixed 8192-event native ring has bounded producer
+reservation attempts, no producer allocation or I/O, and exposes cumulative loss
+in `get_status().as_dict()["diagnostic_dropped"]` plus explicit loss events.
+Drain frequently (for example once per dataset row). Traces link submission,
+planner consumption, command, SDK enqueue, and feedback IDs. `sdk_enqueue` is
+`OnSetSend` acceptance; `sdk_slot_released` is the later `OnClearSet` observation.
+Neither claims the vendor timer's actual wire-send timestamp. Native events use
+`tianji_native_steady`; Python diagnostics publish a bracketed offset interval to
+`host_monotonic`, including the measurement uncertainty.
+
+`configure_trajectory_settling(position_rad, velocity_rad_s, duration_s,
+min_samples, timeout_s, feedback_max_age_s)` configures diagnostics before start.
+Home completes when interpolation finishes, matching the committed control flow.
+`trajectory_precision` and `trajectory_completed` retain measured joints,
+velocities, target joints, feedback identity, `at_target` and `settled`.
+Completion does not claim measured precision or stability. Unmet precision warns
+without extending Home or raising a motion fault. Feedback watchdogs, SDK faults,
+joint bounds and command-step protection still apply.
+Diagnostic defaults are 0.01 rad, 0.02 rad/s, 0.1 s, 5 samples and 0.1 s maximum
+feedback age. The legacy `timeout_s` argument remains for configuration
+compatibility and no longer changes Home completion. Hardware-free tests may use
+`configure_simulated_feedback(gain, publish)` and select the production FK/IK
+model with `use_simulated_pinocchio()` before starting a simulated controller.
+
+Rebuild the extension for these completion semantics and the typed
+`RecordingTargetUnavailableError`, which distinguishes unavailable recording
+labels from control or SDK faults.
