@@ -196,7 +196,7 @@ Neither claims the vendor timer's actual wire-send timestamp. Native events use
 
 `configure_trajectory_settling(position_rad, velocity_rad_s, duration_s,
 min_samples, timeout_s, feedback_max_age_s)` configures diagnostics before start.
-Home completes when interpolation finishes, matching the committed control flow.
+With the default controller, Home completes when interpolation finishes.
 `trajectory_precision` and `trajectory_completed` retain measured joints,
 velocities, target joints, feedback identity, `at_target` and `settled`.
 Completion does not claim measured precision or stability. Unmet precision warns
@@ -211,3 +211,28 @@ model with `use_simulated_pinocchio()` before starting a simulated controller.
 Rebuild the extension for these completion semantics and the typed
 `RecordingTargetUnavailableError`, which distinguishes unavailable recording
 labels from control or SDK faults.
+
+### Optional RoboGuard collision checks
+
+Build with `LIBPYTIANJI_ROBOGUARD_SOURCE` set to the absolute path of the pinned
+`xense-roboguard` source tree, as an environment variable or a CMake argument.
+Before `start()`, call `configure_collision_guard(station)` with the RoboGuard
+0.1.0 `Station` constructed from the assembly URDF, hard-stop collision profile
+and two ordered seven-joint arms. The native controller copies the prepared
+geometry and pair definitions, including margins, and owns the guard used by
+its I/O thread. The station must use a static environment.
+
+The first measured position must clear the hard-stop geometry. For Cartesian
+motion and Home, the sender checks each new joint segment from the last
+SDK-accepted position to the next interpolated command. On interception both
+arms hold the accepted position. Release the active pedals and re-engage to
+anchor the next Cartesian stream. A newly requested safe Home can move away
+from the hold. A guarded Home completes after its final command is accepted by
+the SDK. Interception raises `RuntimeError` in `wait_for_trajectory()`.
+
+`get_status().as_dict()` reports `collision_latched`, `collision_hold_count`,
+`collision_pair_index`, `collision_clearance_m`, `collision_accepted_q` and
+`collision_failed_trajectory_sequence`. Recording emits `collision_hold` with
+the candidate and accepted joint positions in radians. To exercise the sender
+with a synthetic obstacle and the simulated SDK, install the guarded wheel
+and run `pytest tests/test_collision_guard.py` in this directory.

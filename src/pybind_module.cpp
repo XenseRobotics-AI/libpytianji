@@ -1,5 +1,8 @@
 #include "native_controller.hpp"
 #include "pink_ik.hpp"
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+#include <xense_roboguard/guard.hpp>
+#endif
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -48,6 +51,55 @@ std::array<bool, 2> toMask(const py::handle &value) {
   }
   return toArray<bool, 2>(value, "active_mask");
 }
+
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+std::shared_ptr<xense_roboguard::Guard> nativeStationGuard(const py::object &station) {
+  // RoboGuard's Python wheel may use a different pybind11 ABI. Copy the
+  // pinned StationCollision constructor arguments once rather than exchanging
+  // extension-owned pointers or acquiring the GIL during a command tick.
+  using namespace xense_roboguard;
+  auto collision = station.attr("collision");
+  auto args = collision.attr("_native_args").cast<py::tuple>();
+  if (args.size() != 8 || !args[7].is_none())
+    throw std::invalid_argument("Tianji needs a static RoboGuard station without test plates");
+  auto urdf = station.attr("urdf");
+  auto digest = py::module_::import("hashlib").attr("sha256")(urdf.attr("read_bytes")()).attr("hexdigest")();
+  if (!digest.equal(collision.attr("profile")["urdf_sha256"]))
+    throw std::invalid_argument("Tianji collision profile no longer matches the assembly URDF");
+  std::vector<CollisionShape> shapes;
+  for (auto source : args[1]) {
+    CollisionShape shape;
+    shape.frame = source.attr("frame").cast<std::string>();
+    shape.type = source.attr("type").cast<int>();
+    shape.xyz = source.attr("xyz").cast<decltype(shape.xyz)>();
+    shape.rpy = source.attr("rpy").cast<decltype(shape.rpy)>();
+    shape.size = source.attr("size").cast<decltype(shape.size)>();
+    shape.radius = source.attr("radius").cast<double>();
+    shape.length = source.attr("length").cast<double>();
+    shape.vertices = source.attr("vertices").cast<decltype(shape.vertices)>();
+    shape.faces = source.attr("faces").cast<decltype(shape.faces)>();
+    shapes.push_back(std::move(shape));
+  }
+  auto path = py::str(urdf).cast<std::string>();
+  auto scene = std::make_shared<StationCollisionModel>(
+      path, std::move(shapes), args[2].cast<std::vector<std::array<int, 2>>>(),
+      args[3].cast<std::vector<double>>(), args[4].cast<double>(), args[5].cast<double>(),
+      args[6].cast<double>());
+  std::vector<ArmSpec> arms;
+  for (auto declared : station.attr("arms")) {
+    auto spec = declared.attr("spec")();
+    ArmSpec arm;
+    arm.name = spec.attr("name").cast<std::string>();
+    arm.joints = spec.attr("joints").cast<decltype(arm.joints)>();
+    arm.root_frame = spec.attr("root_frame").cast<std::string>();
+    arm.tool_frame = spec.attr("tool_frame").cast<std::string>();
+    arm.tool = spec.attr("tool").cast<decltype(arm.tool)>();
+    arms.push_back(std::move(arm));
+  }
+  auto defaults = station.attr("guard").attr("defaults")().cast<std::vector<double>>();
+  return std::make_shared<Guard>(std::move(scene), path, defaults, arms);
+}
+#endif
 
 py::dict stateToDict(const TianjiState &state) {
   py::dict result;
@@ -104,6 +156,12 @@ py::dict statusToDict(const TianjiStatus &status) {
   result["command_timed_out"] = status.command_timed_out;
   result["feedback_ready"] = status.feedback_ready;
   result["command_ready"] = status.command_ready;
+  result["collision_hold_count"] = status.collision.generation;
+  result["collision_pair_index"] = status.collision.pair_index;
+  result["collision_accepted_q"] = status.collision.accepted_q;
+  result["collision_clearance_m"] = status.collision.clearance_m;
+  result["collision_latched"] = status.collision_latched;
+  result["collision_failed_trajectory_sequence"] = status.collision_failed_trajectory_sequence;
   result["diagnostic_dropped"] = status.diagnostic_dropped;
   result["fault_message"] = std::string(status.fault_message.data());
   return result;
@@ -111,7 +169,7 @@ py::dict statusToDict(const TianjiStatus &status) {
 
 py::dict targetToDict(const RecordingTarget &target) {
   static const char *reasons[] = {"startup_anchor", "target", "held", "enable_anchor",
-      "watchdog_hold", "ik_rejected", "cancelled", "trajectory"};
+      "watchdog_hold", "ik_rejected", "cancelled", "trajectory", "collision_hold"};
   py::dict result;
   result["tcp_left"] = target.pose[0];
   result["tcp_right"] = target.pose[1];
@@ -133,7 +191,7 @@ py::dict targetToDict(const RecordingTarget &target) {
 py::dict eventToDict(const RecordingEvent &event) {
   static const char *names[] = {"target_submit", "target_consume", "planner_command",
       "sdk_enqueue", "sdk_slot_released", "feedback", "trajectory_submit",
-      "trajectory_completed", "fault", "io_safety_hold", "diagnostic_loss", "trajectory_precision"};
+      "trajectory_completed", "fault", "io_safety_hold", "diagnostic_loss", "trajectory_precision", "collision_hold"};
   py::dict result;
   result["stream"] = "tianji_native";
   result["event"] = names[static_cast<int>(event.kind)];
@@ -155,6 +213,10 @@ py::dict eventToDict(const RecordingEvent &event) {
   result["trajectory_sequence"] = event.trajectory_sequence;
   result["status"] = event.status;
   result["hold"] = event.hold;
+  if (event.kind == EventKind::CollisionHold) {
+    result["candidate_q"] = event.target_q;
+    result["pair_index"] = event.status;
+  }
   if (event.kind == EventKind::Feedback) {
     result["read_start_timestamp_ns"] = event.read_start_timestamp_ns;
     result["sdk_frame_serial"] = event.sdk_frame_serial;
@@ -388,6 +450,11 @@ PYBIND11_MODULE(_native, module) {
            py::arg("left_tool_dyn") = std::array<double, 10>{},
            py::arg("right_tool_kine") = std::array<double, 6>{},
            py::arg("right_tool_dyn") = std::array<double, 10>{})
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+      .def("configure_collision_guard", [](NativeTianjiController &controller, const py::object &station) {
+             controller.configureCollisionGuard(nativeStationGuard(station));
+           }, py::arg("station"), "Configure an independent native guard before starting the sender.")
+#endif
       .def("start", &NativeTianjiController::start,
            "Start native planner and SDK I/O threads.",
            py::call_guard<py::gil_scoped_release>())

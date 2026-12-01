@@ -1,5 +1,8 @@
 #include "native_controller.hpp"
 #include "pink_ik.hpp"
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+#include <xense_roboguard/guard.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -431,13 +434,39 @@ const char *NativeTianjiController::modeName(ControllerMode mode) noexcept {
   }
 }
 
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+void NativeTianjiController::configureCollisionGuard(std::shared_ptr<xense_roboguard::Guard> guard) {
+  std::lock_guard<std::mutex> lock(status_mutex_);
+  if (running_.load()) throw std::logic_error("Configure the Tianji collision guard before start");
+  if (!guard || guard->dof() != std::vector<int>{7, 7})
+    throw std::invalid_argument("Tianji collision guard needs exactly two seven-joint arms");
+  for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+    const auto &spec = guard->specs()[arm];
+    const std::string suffix = arm == 0 ? "_L" : "_R";
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+      if (spec.joints[j] != "Joint" + std::to_string(j + 1) + suffix)
+        throw std::invalid_argument("Tianji collision guard joint order differs from the SDK");
+    }
+  }
+  collision_guard_ = std::move(guard);
+}
+#endif
+
 void NativeTianjiController::start() { startImpl(); }
 
 void NativeTianjiController::startImpl() {
-  bool expected = false;
-  if (!running_.compare_exchange_strong(expected, true)) {
-    throw std::runtime_error("Tianji native controller is already running");
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    if (running_.exchange(true))
+      throw std::runtime_error("Tianji native controller is already running");
   }
+  collision_hold_mailbox_.write(CollisionHold{});
+  collision_released_generation_.store(0);
+  collision_failed_trajectory_sequence_.store(0);
+  sent_trajectory_endpoint_.store(0);
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+  if (collision_guard_) collision_guard_->reset();
+#endif
   stop_requested_.store(false, std::memory_order_release);
   emergency_requested_.store(false, std::memory_order_release);
   io_ready_.store(false, std::memory_order_release);
@@ -517,6 +546,7 @@ void NativeTianjiController::startImpl() {
   trajectory_mailbox_.write(JointTrajectory{});
   cartesian_mailbox_.write(empty_target);
   command_mailbox_.write(empty_command);
+  certified_send_mailbox_.write(empty_command);
   TianjiState empty_state{};
   empty_state.tcp_left = identityPose();
   empty_state.tcp_right = identityPose();
@@ -772,11 +802,15 @@ bool NativeTianjiController::waitForTrajectory(double timeout_s) {
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::duration<double>(timeout_s);
   std::unique_lock<std::mutex> lock(status_mutex_);
-  return status_cv_.wait_until(lock, deadline, [this, requested] {
-    return trajectory_done_sequence_.load(std::memory_order_acquire) >= requested ||
+  status_cv_.wait_until(lock, deadline, [this, requested] {
+    return collision_failed_trajectory_sequence_.load() == requested ||
+           trajectory_done_sequence_.load(std::memory_order_acquire) >= requested ||
            fault_code_.load(std::memory_order_acquire) != 0 ||
            !running_.load(std::memory_order_acquire);
-  }) && trajectory_done_sequence_.load(std::memory_order_acquire) >= requested;
+  });
+  if (requested && collision_failed_trajectory_sequence_.load() == requested)
+    throw std::runtime_error("Tianji collision guard intercepted the joint trajectory");
+  return trajectory_done_sequence_.load(std::memory_order_acquire) >= requested;
 }
 
 void NativeTianjiController::cancel() {
@@ -874,7 +908,8 @@ TianjiState NativeTianjiController::getState() const {
     state.planned_tcp_right = planned.tcp_right;
   }
   JointCommand command{};
-  if (command_mailbox_.read(command)) {
+  const auto &published = collision_guard_ ? certified_send_mailbox_ : command_mailbox_;
+  if (published.read(command)) {
     state.last_command_q = command.q;
     state.command_sequence = command.sequence;
     state.command_target_sequence = command.source_sequence;
@@ -990,6 +1025,9 @@ TianjiStatus NativeTianjiController::getStatus() const {
       last_target != 0 && status.timestamp_ns > last_target
           ? status.timestamp_ns - last_target
           : 0;
+  collision_hold_mailbox_.read(status.collision);
+  status.collision_latched = status.collision.generation > collision_released_generation_.load();
+  status.collision_failed_trajectory_sequence = collision_failed_trajectory_sequence_.load();
   status.planner_hz = planner_hz_;
   status.io_hz = io_hz_;
   status.command_period_ms = static_cast<int>(command_period_ns_ / 1'000'000);
@@ -1439,8 +1477,32 @@ void NativeTianjiController::notifyTrajectoryDone(std::uint64_t sequence) noexce
   status_cv_.notify_all();
 }
 
+void NativeTianjiController::acceptCollisionHold(const CollisionHold &hold) {
+  planner_q_ = hold.accepted_q;
+  for (std::size_t arm = 0; arm < kArmCount; ++arm) {
+    ArmVector accepted{};
+    std::copy_n(planner_q_.begin() + arm * kArmDof, kArmDof, accepted.begin());
+    planner_pose_[arm] = fkArm(arm, accepted);
+    segment_active_[arm] = false;
+    arm_segment_complete_[arm] = true;
+    recording_target_.pose[arm] = planner_pose_[arm];
+    recording_target_.reason[arm] = TargetReason::CollisionHold;
+    recording_target_.active[arm] = false;
+    recording_target_.resolved_sequence[arm] = hold.cartesian_cutoff;
+  }
+  recording_target_.timestamp_ns = nowNs();
+  consumed_sequence_.store(hold.cartesian_cutoff);
+  last_started_trajectory_seq_ = std::max(last_started_trajectory_seq_, hold.trajectory_cutoff);
+  active_trajectory_seq_ = 0;
+  if (active_trajectory_sequence_.load() <= hold.trajectory_cutoff) {
+    trajectory_active_.store(false);
+    active_trajectory_sequence_.store(0);
+  }
+}
+
 void NativeTianjiController::plannerLoop() {
   configureRealtimeThread(true);
+  CollisionHold planner_intercept{};
   planner_ready_.store(true, std::memory_order_release);
   auto next_tick = std::chrono::steady_clock::now();
   while (!stop_requested_.load(std::memory_order_acquire) &&
@@ -1513,6 +1575,14 @@ void NativeTianjiController::plannerLoop() {
       if (next_trajectory_sequence_.load(std::memory_order_acquire) <=
           cancel_trajectory) {
         cancel_trajectory_sequence_.store(0, std::memory_order_release);
+      }
+    }
+
+    if (collision_guard_) {
+      CollisionHold newest{};
+      if (collision_hold_mailbox_.read(newest) && newest.generation > planner_intercept.generation) {
+        planner_intercept = newest;
+        acceptCollisionHold(newest);
       }
     }
 
@@ -1609,6 +1679,7 @@ void NativeTianjiController::plannerLoop() {
     command.timestamp_ns = tick_start;
     command.source_sequence = 0;
     command.sequence = ++planner_command_sequence_;
+    command.collision_generation = planner_intercept.generation;
     command.feedback_sequence = feedback_snapshot.feedback_sequence;
     command.trajectory_sequence = active_trajectory_seq_;
     command.hold = false;
@@ -1638,7 +1709,9 @@ void NativeTianjiController::plannerLoop() {
           velocity <= settling_.velocity_tolerance;
       const bool settled = settling_.update(tick_start, feedback_snapshot.arm_sequence,
           feedback_snapshot.host_arrival_ns, fresh, position_error, velocity);
-      const bool completed = alpha >= 1.0 - 1.0e-9;
+      command.trajectory_endpoint = alpha >= 1.0 - 1.0e-9;
+      const bool completed = command.trajectory_endpoint &&
+          (!collision_guard_ || sent_trajectory_endpoint_.load() == active_trajectory_seq_);
       RecordingEvent precision{};
       precision.kind = completed ? EventKind::TrajectoryCompleted : EventKind::TrajectoryPrecision;
       precision.trajectory_sequence = active_trajectory_seq_;
@@ -1685,11 +1758,31 @@ void NativeTianjiController::plannerLoop() {
     } else {
       CartesianTarget target{};
       const bool have_target = readLatestTarget(target);
+      bool collision_blocked = planner_intercept.generation > collision_released_generation_.load();
+      if (collision_blocked && have_target && target.sequence > planner_intercept.cartesian_cutoff) {
+        bool all_released = true;
+        for (std::size_t arm = 0; arm < kArmCount; ++arm)
+          if (planner_intercept.require_release[arm] &&
+              target.release_sequence[arm] <= planner_intercept.cartesian_cutoff)
+            all_released = false;
+        if (all_released) {
+          collision_blocked = false;
+          collision_released_generation_.store(planner_intercept.generation);
+        }
+      }
       std::array<bool, 2> updated{};
       bool reanchor_failed = false;
       for (std::size_t arm = 0; arm < kArmCount; ++arm) {
         if (!have_target || target.arm_sequence[arm] <= recording_target_.resolved_sequence[arm])
           continue;
+        if (collision_blocked) {
+          recording_target_.resolved_sequence[arm] = target.arm_sequence[arm];
+          recording_target_.arm_target_sequence[arm] = target.arm_sequence[arm];
+          recording_target_.release_sequence[arm] = target.release_sequence[arm];
+          recording_target_.reason[arm] = TargetReason::CollisionHold;
+          recording_target_.timestamp_ns = tick_start;
+          continue;
+        }
         updated[arm] = true;
         const bool gap_expired = segment_active_[arm] && recording_target_.arrival_ns[arm] &&
             target.arrival_ns[arm] > recording_target_.arrival_ns[arm] + command_timeout_ns_;
@@ -2009,6 +2102,88 @@ void NativeTianjiController::updateSimulatedState(const JointCommand &command,
   feedback_ready_.store(true, std::memory_order_release);
 }
 
+bool NativeTianjiController::collisionSeedSafe(const JointVector &q) {
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+  if (collision_guard_) {
+    try {
+      std::vector<Eigen::VectorXd> arms;
+      for (std::size_t a = 0; a < kArmCount; ++a)
+        arms.emplace_back(Eigen::Map<const Eigen::VectorXd>(q.data() + a * kArmDof, kArmDof));
+      const auto result = collision_guard_->collision()->check(collision_guard_->stationQ(arms));
+      if (!result.safe) {
+        char message[128];
+        std::snprintf(message, sizeof(message), "Unsafe measured Tianji startup geometry: pair=%d clearance=%.6f m",
+                      result.pair, result.clearance);
+        setFault(13, message);
+        return false;
+      }
+    } catch (const std::exception &error) {
+      setFault(13, error.what());
+      return false;
+    }
+  }
+#else
+  (void)q;
+#endif
+  return true;
+}
+
+bool NativeTianjiController::certifyCollisionCommand(JointCommand &command, CollisionHold &hold) {
+#ifdef LIBPYTIANJI_WITH_ROBOGUARD
+  using xense_roboguard::StepStatus;
+  std::vector<xense_roboguard::ArmInput> arms(kArmCount);
+  std::vector<Eigen::VectorXd> candidate(kArmCount);
+  for (std::size_t a = 0; a < kArmCount; ++a) {
+    auto &arm = arms[a];
+    arm.q = Eigen::Map<const Eigen::VectorXd>(io_last_sent_q_.data() + a * kArmDof, kArmDof);
+    arm.reference = arm.q;
+    candidate[a] = Eigen::Map<const Eigen::VectorXd>(command.q.data() + a * kArmDof, kArmDof);
+    arm.active = (arm.q.array() != candidate[a].array()).any();
+    arm.joint_mode = true;
+    arm.max_velocity = Eigen::VectorXd::Constant(kArmDof, max_joint_velocity_deg_s_ * kDegToRad);
+    arm.joint_lower.resize(kArmDof);
+    arm.joint_upper.resize(kArmDof);
+    for (std::size_t j = 0; j < kArmDof; ++j) {
+      const auto lower = kine_ready_ ? vendor_lower_deg_[a][j] * kDegToRad : -kPi;
+      const auto upper = kine_ready_ ? vendor_upper_deg_[a][j] * kDegToRad : kPi;
+      arm.joint_lower[j] = use_application_joint_limits_ ?
+          std::max(lower, (a == 0 ? left_joint_min_rad_ : right_joint_min_rad_)[j]) : lower;
+      arm.joint_upper[j] = use_application_joint_limits_ ?
+          std::min(upper, (a == 0 ? left_joint_max_rad_ : right_joint_max_rad_)[j]) : upper;
+      if (kine_ready_)
+        arm.max_velocity[j] = std::min(arm.max_velocity[j], vendor_velocity_deg_s_[a][j] * kDegToRad);
+    }
+  }
+  const double period = static_cast<double>(command_period_ns_) * 1.0e-9;
+  auto context = collision_guard_->beginTick(arms, period);
+  auto result = collision_guard_->certifyStep(context, arms, candidate);
+  if (result.status != StepStatus::Safe && result.status != StepStatus::InterceptedHold)
+    throw std::runtime_error("Unsupported RoboGuard decision");
+  for (std::size_t a = 0; a < kArmCount; ++a) {
+    const auto &joints = result.q.at(a);
+    if (joints.size() != kArmDof || !joints.allFinite())
+      throw std::runtime_error("Invalid RoboGuard joint command");
+    ArmVector accepted{};
+    std::copy_n(joints.data(), kArmDof, accepted.begin());
+    if (!jointWithinLimits(a, accepted) || !j67WithinLimits(a, accepted))
+      throw std::runtime_error("RoboGuard result exceeds Tianji joint limits");
+    std::copy(accepted.begin(), accepted.end(), command.q.begin() + a * kArmDof);
+  }
+  if (result.status == StepStatus::InterceptedHold) {
+    hold.pair_index = result.clearance.pair;
+    hold.clearance_m = result.clearance.clearance;
+    hold.accepted_q = command.q;
+    command.hold = true;
+    collision_guard_->reset();
+    return true;
+  }
+#else
+  (void)command;
+  (void)hold;
+#endif
+  return false;
+}
+
 void NativeTianjiController::ioLoop() {
   configureRealtimeThread(false);
   bool setup_ok = true;
@@ -2128,11 +2303,13 @@ void NativeTianjiController::ioLoop() {
   // law.  The first host position command is sent only after both arms report
   // joint-impedance PD, and is always the latest measured q.
   auto send_joint_hold = [&]() -> bool {
-    if (!measured_feedback_is_safe() ||
-        !send_joint_command(io_feedback_q_, kCommandSlotTimeoutNs)) {
+    if (!measured_feedback_is_safe() || (!io_has_sent_command_ && !collisionSeedSafe(io_feedback_q_)))
       return false;
-    }
-    io_last_sent_q_ = io_feedback_q_;
+    // Seed from physical feedback once. During guarded startup all further
+    // setup transactions refresh that same position, never an unchecked step.
+    const auto &seed = collision_guard_ && io_has_sent_command_ ? io_last_sent_q_ : io_feedback_q_;
+    if (!send_joint_command(seed, kCommandSlotTimeoutNs)) return false;
+    io_last_sent_q_ = seed;
     io_has_sent_command_ = true;
     return true;
   };
@@ -2373,6 +2550,7 @@ void NativeTianjiController::ioLoop() {
     simulation_hold.q.fill(0.0);
     simulation_hold.hold = true;
     updateSimulatedState(simulation_hold, nowNs());
+    setup_ok = collisionSeedSafe(io_feedback_q_);
   }
   if (!setup_ok) {
     io_ready_.store(false, std::memory_order_release);
@@ -2397,6 +2575,7 @@ void NativeTianjiController::ioLoop() {
 
   std::uint64_t next_tick = nowNs();
   std::uint64_t next_command = next_tick;
+  CollisionHold io_intercept{};
   // The controller publishes feedback at roughly 1 kHz, but a short burst of
   // host scheduling/network jitter is normal.  Use a 500 ms hard watchdog,
   // matching the command timeout, instead of faulting after a few missed
@@ -2465,6 +2644,7 @@ void NativeTianjiController::ioLoop() {
         // session failures when a Pink/Pinocchio IK waypoint is briefly invalid.
         command.q = io_last_sent_q_;
         command.hold = true;
+        command.trajectory_endpoint = false;
         RecordingEvent event{};
         event.kind = EventKind::IOSafetyHold;
         event.target_sequence = command.source_sequence;
@@ -2477,9 +2657,31 @@ void NativeTianjiController::ioLoop() {
       }
     }
     if (simulate_) {
-      updateSimulatedState(command, tick);
+      JointCommand simulated_command = command;
+      if (collision_guard_) simulated_command.q = io_last_sent_q_;
+      updateSimulatedState(simulated_command, tick);
     }
     if (tick >= next_command) {
+      const JointVector candidate = command.q;
+      bool intercepted = false;
+      if (collision_guard_) {
+        if (command.collision_generation != io_intercept.generation) {
+          command.q = io_last_sent_q_;
+          command.hold = true;
+        } else if (!command.sequence && io_has_sent_command_) {
+          command.q = io_last_sent_q_;
+          command.hold = true;
+        } else if (command.q != io_last_sent_q_) {
+          // Hard geometry is static except for the two arm chains. A refresh
+          // of an already certified position has no new segment to check.
+          try {
+            intercepted = certifyCollisionCommand(command, io_intercept);
+          } catch (const std::exception &error) {
+            setFault(13, error.what());
+            break;
+          }
+        }
+      }
       bool sent = true;
       if (!simulate_) {
         // Allow a short bounded wait for Marvin's asynchronous timer to
@@ -2507,6 +2709,37 @@ void NativeTianjiController::ioLoop() {
       }
       io_last_sent_q_ = command.q;
       io_has_sent_command_ = true;
+      if (collision_guard_) certified_send_mailbox_.write(command);
+      if (intercepted) {
+        ++io_intercept.generation;
+        io_intercept.cartesian_cutoff = next_cartesian_sequence_.load();
+        io_intercept.trajectory_cutoff = next_trajectory_sequence_.load();
+        CartesianTarget target{};
+        const bool have_target = readLatestTarget(target);
+        for (std::size_t arm = 0; arm < kArmCount; ++arm)
+          io_intercept.require_release[arm] = !have_target || target.active[arm];
+        if (command.trajectory_sequence || trajectory_active_.load())
+          collision_failed_trajectory_sequence_.store(io_intercept.trajectory_cutoff);
+        collision_hold_mailbox_.write(io_intercept);
+        RecordingEvent event{};
+        event.kind = EventKind::CollisionHold;
+        event.command_sequence = command.sequence;
+        event.trajectory_sequence = command.trajectory_sequence;
+        event.target_sequence = command.source_sequence;
+        event.arm_target_sequence = command.arm_target_sequence;
+        event.status = io_intercept.pair_index;
+        event.q = command.q;
+        event.target_q = candidate;
+        event.hold = true;
+        recordEvent(event);
+        status_cv_.notify_all();
+      } else if (collision_guard_ && command.trajectory_endpoint &&
+                 command.collision_generation == io_intercept.generation) {
+        bool reached = true;
+        for (std::size_t j = 0; j < kJointCount; ++j)
+          if (std::abs(candidate[j] - command.q[j]) > kPositionEpsilon) reached = false;
+        if (reached) sent_trajectory_endpoint_.store(command.trajectory_sequence);
+      }
       last_command_sent_ns_.store(tick, std::memory_order_release);
       next_command = tick + command_period_ns_;
     }
