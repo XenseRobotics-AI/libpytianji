@@ -27,4 +27,4 @@ packages = ["libpytianji"]
 include-package-data = true
 
 [tool.setuptools.package-data]
-libpytianji = ["_native*.so", "libKine.so", "libMarvinSDK.so", "*.MvKDCfg", "urdf/*.urdf", "meshes/*.STL"]
+libpytianji = ["_native*.so", "libKine.so", "libMarvinSDK.so", "*.MvKDCfg", "urdf/*.urdf", "include/*.h", "meshes/*.STL"]

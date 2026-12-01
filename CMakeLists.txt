@@ -139,14 +139,7 @@ target_link_libraries(_native PRIVATE
   boost_serialization
   Threads::Threads
 )
-set(LIBPYTIANJI_ROBOGUARD_SOURCE "$ENV{LIBPYTIANJI_ROBOGUARD_SOURCE}" CACHE PATH
-    "Optional pinned xense-roboguard source directory")
-if(LIBPYTIANJI_ROBOGUARD_SOURCE)
-  set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
-  add_subdirectory("${LIBPYTIANJI_ROBOGUARD_SOURCE}" roboguard EXCLUDE_FROM_ALL)
-  target_link_libraries(_native PRIVATE xense_roboguard::core)
-  target_compile_definitions(_native PRIVATE LIBPYTIANJI_WITH_ROBOGUARD)
-endif()
+target_include_directories(_native PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libpytianji/include")
 
 target_compile_options(_native PRIVATE -Wall -Wextra -Wpedantic)
 # Pinocchio's default joint collection contains more than Boost.MPL's legacy

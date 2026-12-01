@@ -13,7 +13,7 @@
 #include <type_traits>
 #include "recording.hpp"
 
-namespace xense_roboguard { class Guard; }
+#include "command_filter.h"
 
 namespace libpytianji {
 
@@ -65,7 +65,7 @@ struct TianjiState {
 };
 
 enum class TargetReason : int { StartupAnchor, Target, Held, EnableAnchor,
-                                WatchdogHold, IKRejected, Cancelled, Trajectory, CollisionHold };
+                                WatchdogHold, IKRejected, Cancelled, Trajectory, FilterHold };
 struct RecordingTarget {
   Pose pose[2];
   std::array<TargetReason, 2> reason;
@@ -84,7 +84,7 @@ struct RecordingTarget {
 enum class EventKind : int { TargetSubmit, TargetConsume, PlannerCommand,
                             SDKEnqueue, SDKSlotReleased, Feedback,
                             TrajectorySubmit, TrajectoryCompleted, Fault,
-                            IOSafetyHold, Loss, TrajectoryPrecision, CollisionHold };
+                            IOSafetyHold, Loss, TrajectoryPrecision, FilterHold };
 struct RecordingEvent {
   EventKind kind{};
   std::uint64_t sequence{0};
@@ -114,20 +114,20 @@ struct RecordingEvent {
   bool feedback_valid{false};
 };
 
-struct CollisionHold {
+struct FilterHold {
   std::uint64_t generation{0};
   std::uint64_t cartesian_cutoff{0};
   std::uint64_t trajectory_cutoff{0};
   std::array<bool, 2> require_release{};
   JointVector accepted_q{};
-  int pair_index{-1};
-  double clearance_m{0.0};
+  int detail_index{-1};
+  double detail_value{0.0};
 };
 
 struct TianjiStatus {
-  CollisionHold collision{};
-  bool collision_latched{false};
-  std::uint64_t collision_failed_trajectory_sequence{0};
+  FilterHold filter{};
+  bool filter_latched{false};
+  std::uint64_t filter_failed_trajectory_sequence{0};
   ControllerMode mode{ControllerMode::Stopped};
   std::uint64_t target_sequence{0};
   std::uint64_t consumed_sequence{0};
@@ -262,9 +262,7 @@ public:
   NativeTianjiController &operator=(const NativeTianjiController &) = delete;
 
   void start();
-#ifdef LIBPYTIANJI_WITH_ROBOGUARD
-  void configureCollisionGuard(std::shared_ptr<xense_roboguard::Guard> guard);
-#endif
+  void setCommandFilter(const TianjiCommandFilter *filter);
   std::uint64_t submitCartesianTargets(const Pose &left_pose,
                                        const Pose &right_pose,
                                        const std::array<bool, 2> &active,
@@ -320,7 +318,7 @@ private:
   };
 
   struct JointCommand {
-    std::uint64_t collision_generation;
+    std::uint64_t filter_generation;
     bool trajectory_endpoint;
     JointVector q;
     std::uint64_t source_sequence;
@@ -332,9 +330,9 @@ private:
     std::uint64_t trajectory_sequence;
   };
 
-  bool collisionSeedSafe(const JointVector &q);
-  bool certifyCollisionCommand(JointCommand &command, CollisionHold &hold);
-  void acceptCollisionHold(const CollisionHold &hold);
+  bool validateFilterSeed(const JointVector &q);
+  bool filterCommand(JointCommand &command, FilterHold &hold);
+  void acceptFilterHold(const FilterHold &hold);
   void startImpl();
   void stopImpl(bool emergency);
   void ioLoop();
@@ -413,11 +411,11 @@ private:
   std::atomic<bool> startup_failed_{false};
   std::atomic<bool> scheduler_degraded_{false};
 
-  std::shared_ptr<xense_roboguard::Guard> collision_guard_;
+  const TianjiCommandFilter *command_filter_{nullptr};
   // I/O publishes an interception only after the certified stop position is sent.
-  SeqSlot<CollisionHold> collision_hold_mailbox_;
-  std::atomic<std::uint64_t> collision_released_generation_{0};
-  std::atomic<std::uint64_t> collision_failed_trajectory_sequence_{0};
+  SeqSlot<FilterHold> filter_hold_mailbox_;
+  std::atomic<std::uint64_t> filter_released_generation_{0};
+  std::atomic<std::uint64_t> filter_failed_trajectory_sequence_{0};
   std::atomic<std::uint64_t> sent_trajectory_endpoint_{0};
 
   SeqSlot<CartesianTarget> cartesian_mailbox_;
@@ -426,7 +424,7 @@ private:
   CartesianTarget submitted_target_{};
   SeqSlot<JointTrajectory> trajectory_mailbox_;
   SeqSlot<JointCommand> command_mailbox_;
-  SeqSlot<JointCommand> certified_send_mailbox_;
+  SeqSlot<JointCommand> accepted_send_mailbox_;
   SeqSlot<TianjiState> feedback_mailbox_;
   SeqSlot<TianjiState> state_mailbox_;
   SeqSlot<RecordingTarget> recording_target_mailbox_;

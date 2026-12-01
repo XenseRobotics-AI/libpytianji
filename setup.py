@@ -305,6 +305,7 @@ setup(
             "libKine.so",
             "libMarvinSDK.so",
             "*.MvKDCfg",
+            "include/*.h",
             "urdf/*.urdf",
             "meshes/*.STL",
         ]
